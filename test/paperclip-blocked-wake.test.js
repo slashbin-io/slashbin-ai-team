@@ -12,7 +12,7 @@ const assert = require("assert");
 const { mkdtempSync } = require("fs");
 const { join } = require("path");
 const { tmpdir } = require("os");
-const { createPaperclipPoller, outcomeOf, OUTCOME_MARK, buildTaskPrompt, unchangedNote, COMMENT_WAKES, QUIET_MARK } = require("../lib/paperclip");
+const { createPaperclipPoller, outcomeOf, OUTCOME_MARK, buildTaskPrompt, unchangedNote, COMMENT_WAKES, QUIET_MARK, FALLBACK_REPLY, SUPERSEDED_REPLY, failureReply, answerText, isFailurePost } = require("../lib/paperclip");
 
 let pass = 0, fail = 0;
 async function check(label, fn) {
@@ -161,6 +161,114 @@ const me = { id: "agent-em", name: "Engineering Manager" };
     await seat(async () => `Needs your call.\n${OUTCOME_MARK} blocked on Product Owner`).tick();
     assert.strictEqual(b.card.assigneeAgentId, "agent-po", JSON.stringify(b.writes));
     assert.strictEqual(visible(b).length, 2, "the ask and one answer");
+  });
+
+  await check("a failed run's fallback posted after the real answer is never the answer quoted on the next wake", async () => {
+    const b = board({ by: { createdByAgentId: "agent-em" } }), seat = seatOn(b);
+    await seat(async () => STUCK).tick();
+    b.comments.push({ id: "cf", authorAgentId: "agent-em", createdAt: new Date(Date.now() + 5).toISOString(), body: failureReply("timeout") });
+    b.wake("r2"); await seat(async () => STUCK).tick();
+    const bodies = visible(b).filter((c) => c.authorAgentId === "agent-em").map((c) => c.body);
+    const notes = bodies.filter((t) => /^Nothing has changed/.test(t));
+    assert.ok(notes.length, JSON.stringify(bodies));
+    for (const n of notes) {
+      assert.match(n, /Nothing here is mine to do/, "the note must quote the real answer");
+      assert.ok(!n.includes(FALLBACK_REPLY), "the note quoted the fallback");
+    }
+  });
+
+  await check("a card whose last post is a failed run's fallback is not handed to its human creator on the next wake", async () => {
+    const b = board({ by: { createdByAgentId: null, createdByUserId: "user-avery" } }), seat = seatOn(b);
+    await seat(async () => STUCK).tick();
+    assert.strictEqual(b.card.assigneeUserId, null, "the first answer already left the card");
+    b.comments.push({ id: "cf", authorAgentId: "agent-em", createdAt: new Date(Date.now() + 5).toISOString(), body: failureReply("unknown") });
+    b.wake("r2"); await seat(async () => STUCK).tick();
+    assert.strictEqual(b.card.assigneeUserId, null, JSON.stringify(b.writes));
+    assert.ok(b.writes.every((w) => !("assigneeUserId" in w.body)), JSON.stringify(b.writes));
+  });
+
+  // A failed run keeps its seat through every bookkeeping and
+  // acknowledgement wake, each on a poller reloaded from saved state, and every
+  // reader quotes the substantive answer, never a fallback or stub.
+  const MARK = (id) => `<!-- slashbin-attempt:${id}:result -->`;
+  const failures = {
+    "classified fallback": failureReply("timeout"),
+    "bare fallback": FALLBACK_REPLY,
+    "fallback with attempt mark": `${failureReply("transport")}\n\n${MARK("a1")}`,
+    "fallback after a continuation prefix": `Picking up where the last run stopped.\n\n${failureReply("unknown")}\n\n${MARK("a2")}`,
+    "superseded stub alone": SUPERSEDED_REPLY,
+    "two stubs in one post": `${SUPERSEDED_REPLY}\n\n${MARK("a3")}\n\n---\n\n${failureReply("refused")}\n\n${MARK("a4")}`,
+  };
+  for (const [kind, fallback] of Object.entries(failures)) {
+    for (const wakes of [2, 3]) {
+      await check(`answer, then ${kind}, then ${wakes} acknowledgement wakes on reloaded pollers: the card stays with the seat and no note quotes the stub`, async () => {
+        const b = board({ by: { createdByAgentId: null, createdByUserId: "user-avery" } }), seat = seatOn(b);
+        await seat(async () => STUCK).tick();
+        b.comments.push({ id: "cf", authorAgentId: "agent-em", createdAt: new Date(Date.now() + 5).toISOString(), body: fallback });
+        for (let i = 0; i < wakes; i++) { b.wake(`r${i + 2}`); await seat(async () => STUCK).tick(); }
+        assert.strictEqual(b.card.assigneeUserId, null, JSON.stringify(b.writes));
+        assert.ok(b.writes.every((w) => !("assigneeUserId" in w.body)), JSON.stringify(b.writes));
+        const notes = visible(b).filter((c) => c.authorAgentId === "agent-em" && /^Nothing has changed/.test(c.body)).map((c) => c.body);
+        assert.ok(notes.length, "each wake acknowledges");
+        for (const n of notes) {
+          assert.match(n, /Nothing here is mine to do/, n);
+          assert.ok(!n.includes(FALLBACK_REPLY) && !n.includes(SUPERSEDED_REPLY), n);
+        }
+      });
+    }
+  }
+
+  await check("an empty reply, then two acknowledgement wakes on reloaded pollers: the card stays with the seat", async () => {
+    const b = board({ by: { createdByAgentId: null, createdByUserId: "user-avery" } }), seat = seatOn(b);
+    await seat(async () => "").tick();
+    for (const r of ["r2", "r3"]) { b.wake(r); await seat(async () => STUCK).tick(); }
+    assert.ok(b.writes.every((w) => !("assigneeUserId" in w.body)), JSON.stringify(b.writes));
+  });
+
+  await check("a run that throws logs its failure class: the deployed log carries run-failure: <class>", async () => {
+    const lines = [];
+    const log = { info: (o, m) => lines.push(m ?? o), warn: (o, m) => lines.push(m ?? o), error: (o, m) => lines.push(m ?? o), child() { return log; } };
+    const b = board({ by: { createdByAgentId: "agent-em" } }), seat = seatOn(b, { log });
+    await seat(async () => { throw Object.assign(new Error("socket hang up at /home/x"), { code: "ETIMEDOUT" }); }).tick();
+    assert.ok(lines.some((l) => typeof l === "string" && l.includes("run-failure: timeout")), JSON.stringify(lines));
+    assert.ok(visible(b).some((c) => c.body.includes("<!-- run-failure: timeout -->")), "the card carries the class");
+  });
+
+  await check("a post that carries a superseded stub beside the answer is an answer: the note quotes the answer, not the stub", async () => {
+    const b = board({ by: { createdByAgentId: "agent-em" } }), seat = seatOn(b);
+    await seat(async () => STUCK).tick();
+    b.comments.push({ id: "cc", authorAgentId: "agent-em", createdAt: new Date(Date.now() + 5).toISOString(),
+      body: `${SUPERSEDED_REPLY}\n\n${MARK("a5")}\n\n---\n\nWaiting on the vendor key.\n${OUTCOME_MARK} blocked\n\n${MARK("a6")}` });
+    b.wake("r2"); await seat(async () => STUCK).tick();
+    const notes = visible(b).filter((c) => c.authorAgentId === "agent-em" && /^Nothing has changed/.test(c.body)).map((c) => c.body);
+    assert.ok(notes.length, JSON.stringify(visible(b).map((c) => c.body)));
+    assert.match(notes.at(-1), /^Nothing has changed since my last answer: Waiting on the vendor key\./, notes.at(-1));
+  });
+
+  await check("control: a real answer as the last outcome still goes back to its human creator after acknowledgement wakes", async () => {
+    const b = board({ by: { createdByAgentId: null, createdByUserId: "user-avery" } }), seat = seatOn(b);
+    await seat(async () => STUCK).tick();
+    for (const r of ["r2", "r3"]) { b.wake(r); await seat(async () => STUCK).tick(); }
+    assert.ok(b.writes.some((w) => w.body.assigneeUserId === "user-avery"), JSON.stringify(b.writes));
+  });
+
+  await check("answerText: substantive content only, across standalone answers, fallbacks, stubs and composites", async () => {
+    const rows = [
+      ["Done: shipped.", "Done: shipped."],
+      [`Done: shipped.\n\n${MARK("x")}`, "Done: shipped."],
+      [failureReply("timeout"), null],
+      [FALLBACK_REPLY, null],
+      [SUPERSEDED_REPLY, null],
+      [`Resuming.\n\n${failureReply()}\n\n${MARK("y")}`, null],
+      [`${SUPERSEDED_REPLY}\n\n${MARK("y")}\n\n---\n\nDone: shipped.\n\n${MARK("z")}`, "Done: shipped."],
+      [`${failureReply("unknown")}\n\n---\n\n${SUPERSEDED_REPLY}`, null],
+      [`First.\n\n---\n\n${failureReply()}`, "First."],
+    ];
+    for (const [body, want] of rows) {
+      assert.strictEqual(answerText(body), want, body);
+      assert.strictEqual(isFailurePost(body), want === null, body);
+    }
+    assert.strictEqual(isFailurePost(""), false, "an empty body is not a failure post");
   });
 
   await check("a card the bot created itself stays with it: nothing to hand to", async () => {

@@ -25,8 +25,9 @@ const REPO = join(__dirname, "..");
 const SELF = "test/no-internal-names.test.js";
 
 // [pattern, what it catches, files where it is legitimate]
+// An all-numeric "domain" is an npm version pin (`pkg@0.6.2`), never an address.
 const RULES = [
-  [/[\w.+-]+@(?!example\.(?:com|invalid)\b|users\.noreply\.github\.com\b)[\w-]+(?:\.[\w-]+)+/i, "a real email address", ["CODE_OF_CONDUCT.md"]],
+  [/[\w.+-]+@(?!example\.(?:com|invalid)\b|users\.noreply\.github\.com\b|[\d.]*\d(?![\w-]|\.\w))[\w-]+(?:\.[\w-]+)+/i, "a real email address", ["CODE_OF_CONDUCT.md"]],
   [/\b\d{17,20}\b/, "a real Discord id (use 123456789012345678)", []],
 ];
 // Looked for here, then in the main worktree: a linked worktree has no copy.

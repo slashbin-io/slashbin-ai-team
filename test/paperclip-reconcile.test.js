@@ -473,7 +473,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     await new Promise((r) => setTimeout(r, 20));
     b.recover("t-1", "r1");
     await poller(b, async () => assert.fail("ran again without resumeInterrupted"), { stateFile }).tick();
-    assert.ok(b.writes.some((x) => x.body.comment === FALLBACK_REPLY && x.body.status === "blocked"));
+    assert.ok(b.writes.some((x) => x.body.comment?.startsWith(FALLBACK_REPLY) && x.body.status === "blocked"));
   });
 
   await check("case 5, a person cancels the task mid-answer and Paperclip cancels its run: no retry under it; the answer waits for the task's next run", async () => {
@@ -866,7 +866,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     let ran = 0;
     await poller(b, async () => { ran++; return "Answered early."; }, { stateFile }).tick();
     assert.strictEqual(ran, 0, "ran the newer ask under the failed run");
-    const owed = b.writes.filter((x) => x.body.comment === FALLBACK_REPLY);
+    const owed = b.writes.filter((x) => x.body.comment?.startsWith(FALLBACK_REPLY));
     assert.strictEqual(owed.length, 1, "the owed attempt was not posted");
     assert.ok(owed.every((x) => x.runId === "r1" && !x.body.status), JSON.stringify(owed));
     assert.strictEqual(b.issues.get("t-1").status, "blocked", "the card moved for an older ask");
@@ -1087,7 +1087,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
         check: (b) => assert.ok(b.writes.some((x) => x.body.comment?.includes("Finished.") && x.body.comment.includes("T-2 is not done any more") && x.body.status !== "done")) },
       { name: "interrupted, then a linked wait finishes: the fallback, never a rerun", start: { blockedByIssueIds: ["t-2"] }, replies: [],
         steps: [["die", "r1"], ["done", "t-2"], ["retry"]], ran: 0, status: "blocked",
-        check: (b) => assert.ok(b.writes.some((x) => x.body.comment === FALLBACK_REPLY)) },
+        check: (b) => assert.ok(b.writes.some((x) => x.body.comment?.startsWith(FALLBACK_REPLY))) },
       { name: "interrupted, then a linked wait finishes: run once more when allowed", start: { blockedByIssueIds: ["t-2"] }, opts: { resumeInterrupted: true },
         replies: ["sent"], steps: [["die", "r1"], ["done", "t-2"], ["retry"]], ran: 1, status: "done",
         check: (b, prompts) => assert.ok(prompts[0].includes(INTERRUPTED_NOTE)) },
@@ -1194,11 +1194,11 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
         replies: [blockedOn("T-2"), () => new Promise(() => {})], steps: [["done", "t-2"], ["hang", "r1"], ["retry"]], ran: 2, status: "blocked",
         check: (b) => {
           const posted = b.writes.at(-1).body.comment;
-          assert.ok(posted.startsWith("Need T-2.\n\nResuming: T-2") && posted.endsWith(FALLBACK_REPLY), posted);
+          assert.ok(posted.startsWith("Need T-2.\n\nResuming: T-2") && posted.includes(FALLBACK_REPLY), posted);
         } },
       { name: "going on at once interrupted twice: run once more, then the fallback", opts: { resumeInterrupted: true },
         replies: [blockedOn("T-2"), () => new Promise(() => {})], steps: [["done", "t-2"], ["hang", "r1"], ["die", "r2"], ["retry"]], ran: 2, status: "blocked",
-        check: (b) => assert.ok(b.writes.at(-1).body.comment.endsWith(FALLBACK_REPLY)) },
+        check: (b) => assert.ok(b.writes.at(-1).body.comment.includes(FALLBACK_REPLY)) },
       { name: "a person moves the card on mid-answer, then unchanged wakes acknowledge it: their status stands, across restarts",
         replies: [(b) => { b.setStatus("t-1", "in_review", PERSON); return "Did it."; }], steps: [["wake", "r1"], ["wake", "r2"], ["wake", "r3"]], ran: 1, status: "in_review",
         check: (b) => assert.ok(!b.writes.some((x) => x.body.status === "done")) },

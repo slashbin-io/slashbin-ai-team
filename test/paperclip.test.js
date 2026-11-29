@@ -6,7 +6,7 @@ const assert = require("assert");
 const { readFileSync, readdirSync, writeFileSync, mkdtempSync } = require("fs");
 const { join } = require("path");
 const { tmpdir } = require("os");
-const { paperclipBoards, pickOpenRun, askOf, askKey, buildTaskPrompt, replyCollector, createPaperclipPoller, FALLBACK_REPLY, SUPERSEDED_REPLY, ALREADY_ANSWERED, unchangedNote, UNBLOCK_ACTION, OUTCOME_MARK, outcomeOf, refusal } = require("../lib/paperclip");
+const { paperclipBoards, pickOpenRun, askOf, askKey, buildTaskPrompt, replyCollector, createPaperclipPoller, FALLBACK_REPLY, failureReply, failureClass, isFailurePost, isNote, SUPERSEDED_REPLY, ALREADY_ANSWERED, unchangedNote, UNBLOCK_ACTION, OUTCOME_MARK, outcomeOf, refusal } = require("../lib/paperclip");
 
 const bot = readFileSync(join(__dirname, "..", "bot.js"), "utf8");
 let pass = 0, fail = 0;
@@ -364,7 +364,7 @@ const poller = (b, answer) => createPaperclipPoller({
   await check("a failed run still ends the wait, with the fallback", async () => {
     const b = board({ runs: running });
     await poller(b, async () => { throw new Error("boom"); }).tick();
-    assert.strictEqual(b.writes[0].body.comment, FALLBACK_REPLY);
+    assert.strictEqual(b.writes[0].body.comment, failureReply("unknown"));
     // Live 2026-10-12: a Codex run that never started closed its task `done`.
     assert.strictEqual(b.writes[0].body.status, "blocked", "a failed run is not a done task");
   });
@@ -665,7 +665,7 @@ const poller = (b, answer) => createPaperclipPoller({
     await createPaperclipPoller({ url: "https://board.example.com", apiKey: "k", stateFile, log: silent, fetch,
       answer: async () => { calls++; return "the answer"; } }).tick();
     assert.strictEqual(calls, 1, "the ask ran a second time");
-    assert.deepStrictEqual(b.writes.map((w) => [w.runId, w.body.comment]), [["run-2", FALLBACK_REPLY]]);
+    assert.deepStrictEqual(b.writes.map((w) => [w.runId, w.body.comment]), [["run-2", failureReply("unknown")]]);
   });
 
   await check("a run that died is superseded, not 'followed up', when a newer answer goes out with it", async () => {

@@ -12,7 +12,7 @@ const assert = require("assert");
 const { mkdtempSync } = require("fs");
 const { join } = require("path");
 const { tmpdir } = require("os");
-const { createPaperclipPoller, outcomeOf, OUTCOME_MARK, buildTaskPrompt, unchangedNote, COMMENT_WAKES, QUIET_MARK } = require("../lib/paperclip");
+const { createPaperclipPoller, outcomeOf, OUTCOME_MARK, buildTaskPrompt, unchangedNote, COMMENT_WAKES, QUIET_MARK, FALLBACK_REPLY, failureReply } = require("../lib/paperclip");
 
 let pass = 0, fail = 0;
 async function check(label, fn) {
@@ -161,6 +161,30 @@ const me = { id: "agent-em", name: "Engineering Manager" };
     await seat(async () => `Needs your call.\n${OUTCOME_MARK} blocked on Product Owner`).tick();
     assert.strictEqual(b.card.assigneeAgentId, "agent-po", JSON.stringify(b.writes));
     assert.strictEqual(visible(b).length, 2, "the ask and one answer");
+  });
+
+  await check("a failed run's fallback posted after the real answer is never the answer quoted on the next wake", async () => {
+    const b = board({ by: { createdByAgentId: "agent-em" } }), seat = seatOn(b);
+    await seat(async () => STUCK).tick();
+    b.comments.push({ id: "cf", authorAgentId: "agent-em", createdAt: new Date(Date.now() + 5).toISOString(), body: failureReply("timeout") });
+    b.wake("r2"); await seat(async () => STUCK).tick();
+    const bodies = visible(b).filter((c) => c.authorAgentId === "agent-em").map((c) => c.body);
+    const notes = bodies.filter((t) => /^Nothing has changed/.test(t));
+    assert.ok(notes.length, JSON.stringify(bodies));
+    for (const n of notes) {
+      assert.match(n, /Nothing here is mine to do/, "the note must quote the real answer");
+      assert.ok(!n.includes(FALLBACK_REPLY), "the note quoted the fallback");
+    }
+  });
+
+  await check("a card whose last post is a failed run's fallback is not handed to its human creator on the next wake", async () => {
+    const b = board({ by: { createdByAgentId: null, createdByUserId: "user-avery" } }), seat = seatOn(b);
+    await seat(async () => STUCK).tick();
+    assert.strictEqual(b.card.assigneeUserId, null, "the first answer already left the card");
+    b.comments.push({ id: "cf", authorAgentId: "agent-em", createdAt: new Date(Date.now() + 5).toISOString(), body: failureReply("unknown") });
+    b.wake("r2"); await seat(async () => STUCK).tick();
+    assert.strictEqual(b.card.assigneeUserId, null, JSON.stringify(b.writes));
+    assert.ok(b.writes.every((w) => !("assigneeUserId" in w.body)), JSON.stringify(b.writes));
   });
 
   await check("a card the bot created itself stays with it: nothing to hand to", async () => {

@@ -417,6 +417,67 @@ process.exitCode = ${R.exit};
   }
   }
 
+
+  // A policy block: Claude states it on the assistant message (stop_reason / stop_details), often with prose and exit 0.
+  // Read through the real stream handling and runner completion, it stops the card with a note and pauses nothing.
+  const POLICY = [
+    { name: "assistant stop_reason refusal with text, exit 0", port: 20, exit: 0,
+      stdout: [{ type: "assistant", message: { stop_reason: "refusal", content: [{ type: "text", text: "I can't help with that." }] } }, { type: "result", subtype: "success", is_error: false, result: "I can't help with that.", session_id: "s-1" }] },
+    { name: "assistant stop_details refusal with null fields, no text, exit 1", port: 21, exit: 1,
+      stdout: [{ type: "assistant", message: { stop_details: { type: "refusal", category: null, explanation: null }, content: [] } }, { type: "result", subtype: "success", is_error: false, result: "", session_id: "s-1" }] },
+    { name: "both fields, text, exit 0", port: 22, exit: 0,
+      stdout: [{ type: "assistant", message: { stop_reason: "refusal", stop_details: { type: "refusal", category: "x", explanation: "y" }, content: [{ type: "text", text: "No." }] } }, { type: "result", subtype: "success", is_error: false, result: "No.", session_id: "s-1" }] },
+    { name: "final-result stop_reason with text, exit 0", port: 23, exit: 0,
+      stdout: [{ type: "result", subtype: "success", is_error: false, stop_reason: "refusal", result: "I can't help with that.", session_id: "s-1" }] },
+    { name: "safeguards notice with a curly apostrophe on stderr, text, exit 0", port: 24, exit: 0,
+      stdout: [{ type: "result", subtype: "success", is_error: false, result: "Some prose.", session_id: "s-1" }],
+      stderr: "Claude’s safeguards flagged this message." },
+  ];
+  for (const R of POLICY) {
+  console.log(`\nA policy block (${R.name}) stops the card with a note, is not an answer, and pauses no task`);
+  {
+    const ME = { id: "agent-1", name: "Throwaway" };
+    const issue = { id: "iss-1", identifier: "T-1", title: "A question", status: "in_progress", assigneeAgentId: ME.id, createdAt: "2026-01-01T00:00:00Z" };
+    const comments = [{ id: "h1", authorAgentId: null, createdAt: "2026-01-02T00:00:00Z", body: "what is two plus two?" }];
+    const runs = [{ id: "run-1", agentId: ME.id, status: "running" }];
+    const writes = [];
+    const routes = { "/agents/me": ME, "/agents/me/inbox-lite": [{ id: "iss-1" }], "/issues/iss-1": issue,
+      "/issues/iss-1/comments": comments, "/issues/iss-1/runs": runs, "/issues/iss-1/activity": [],
+      "/heartbeat-runs/run-1": { contextSnapshot: {} } };
+    const board = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (d) => { raw += d; });
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        const path = req.url.replace(/^\/api/, "").split("?")[0];
+        if (req.method !== "GET") { writes.push({ method: req.method, path, body: raw }); return res.end("{}"); }
+        if (path in routes) return res.end(JSON.stringify(routes[path]));
+        res.statusCode = 404; res.end("{}");
+      });
+    });
+    await new Promise((r) => board.listen(0, "127.0.0.1", r));
+    const rdir = mkdtempSync(join(tmpdir(), "paperclip-policy-"));
+    for (const d of ["cwd", "state", "history"]) mkdirSync(join(rdir, d));
+    const fake = join(rdir, "claude-blocks.cjs");
+    writeFileSync(fake, `#!/usr/bin/env node
+for (const e of ${JSON.stringify([{ type: "system", subtype: "init", session_id: "s-1" }, ...R.stdout])}) console.log(JSON.stringify(e));
+${R.stderr ? `process.stderr.write(${JSON.stringify(R.stderr + "\n")});` : ""}
+process.exitCode = ${R.exit};
+`);
+    chmodSync(fake, 0o755);
+    const res = await runBot(botEnv(rdir, `pctest-policy-${R.port}`, base + R.port, { PAPERCLIP_URL: `http://127.0.0.1:${board.address().port}`, PAPERCLIP_API_KEY: "test-key", CLAUDE_BIN: fake, PAPERCLIP_EVENTS: "off", PAPERCLIP_POLL_MS: "500" }),
+      run, { until: (o) => /stopped: Claude policy block|policy block/.test(o), timeoutMs: 45000 });
+    await check(`${R.name}: recognised as a policy block, not a runner-wide refusal`, async () => {
+      assert.ok(!/Paperclip run refused by the runner/.test(res.out), "the runner-wide pause was set\n" + res.out.slice(-2000));
+      await waitFor(() => writes.some((w) => /stopped: Claude policy block/.test(w.body)));
+      assert.ok(writes.some((w) => /stopped: Claude policy block/.test(w.body)), JSON.stringify(writes).slice(0, 800));
+      assert.ok(!writes.some((w) => !/stopped: Claude policy block/.test(w.body) && /I can.t help|No\.|Some prose/.test(w.body)), "the refusal prose was posted as an answer");
+    });
+    await stop(res.child);
+    board.close();
+  }
+  }
+
   console.log("\nStartup checks only the runs the enabled surfaces can make");
 
   {

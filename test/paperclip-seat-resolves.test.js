@@ -870,22 +870,31 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     assert.strictEqual(prompts.length, 1, "the same request was run again");
   });
 
-  await check("the policy-block burst threshold trips the shared pause, like an account limit", async () => {
+  await check("the policy-block burst threshold trips the shared pause, and the card that tripped it is still stopped with its note", async () => {
     const b = board();
     let now = Date.parse("2026-11-05T06:00:00Z");
     const seat = seatOn(b, { refusalBackoffMs: 10 * 60_000, clock: () => now, policyBlocks: { record: () => true } });
     const prompts = [];
-    let refuse = true;
-    const answer = async (p) => { prompts.push(p); if (refuse) throw blocked(); return "Released.\nPAPERCLIP-OUTCOME: done"; };
+    const answer = async (p) => { prompts.push(p); throw blocked(); };
     await seat(answer).tick();
-    assert.deepStrictEqual(b.writes, [], `written: ${JSON.stringify(b.writes)}`);
+    assert.strictEqual(prompts.length, 1);
+    assert.ok(visible(b).some((c) => /stopped: Claude policy block/.test(c.body)), `no note: ${JSON.stringify(b.writes)}`);
     now += 9 * 60_000;
     await seat(answer).tick();
     assert.strictEqual(prompts.length, 1, "run again inside the pause");
     now += 2 * 60_000;
-    refuse = false;
-    await seat(answer).tick();
-    assert.strictEqual(prompts.length, 2, "not run again after the pause");
+    await seat(async (p) => { prompts.push(p); return "Released.\nPAPERCLIP-OUTCOME: done"; }).tick();
+    assert.strictEqual(prompts.length, 1, "the stopped card was run again once the pause lifted");
+  });
+
+  await check("a stopped card is not re-woken by a revisit and stays stopped across a restart", async () => {
+    const b = board();
+    const now = Date.parse("2026-11-05T06:00:00Z");
+    const seat = seatOn(b, { refusalBackoffMs: 10 * 60_000, clock: () => now, policyBlocks: { record: () => false } });
+    const prompts = [];
+    await seat(async (p) => { prompts.push(p); throw blocked(); }).tick();
+    for (let i = 0; i < 3; i++) await seat(async (p) => { prompts.push(p); return "Done.\nPAPERCLIP-OUTCOME: done"; }).tick();
+    assert.strictEqual(prompts.length, 1, "the stopped card ran again");
   });
 
   // An ask held on the seat's own card (slashbin_mcp_services#597): the hop names no person's card, and the person answers on this card.

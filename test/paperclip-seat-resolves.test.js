@@ -897,6 +897,30 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     assert.strictEqual(prompts.length, 1, "the stopped card ran again");
   });
 
+  // Successive unchanged wakes: the first is answered by the seat's own acknowledgement ("Nothing has changed since my
+  // last answer"), which becomes the latest comment. It must not erase the stop (TL#195 R1-R8).
+  for (const [cfgName, cfg] of [["PAPERCLIP_REWAKE=2", { rewake: 2 }], ["resolveOwn, route, rewake off", { resolveOwn: true, ...ROUTE }]]) {
+    for (const recreated of [false, true]) {
+      await check(`a policy-stopped card stays stopped across unchanged wakes (${cfgName}, ${recreated ? "recreated" : "retained"} poller): one model run`, async () => {
+        const b = board({ by: { createdByAgentId: "agent-em" } });
+        const now = Date.parse("2026-11-05T06:00:00Z");
+        const seat = seatOn(b, { refusalBackoffMs: 10 * 60_000, clock: () => now, policyBlocks: { record: () => false }, ...cfg });
+        const prompts = [];
+        const answer = async (p) => { prompts.push(p); if (prompts.length === 1) throw blocked(); return "Done.\nPAPERCLIP-OUTCOME: done"; };
+        let held = seat(answer);
+        b.wake("r1"); await held.tick();
+        assert.strictEqual(prompts.length, 1);
+        for (const r of ["r2", "r3", "r4", "r5", "r6"]) {
+          if (recreated) held = seat(answer);
+          b.wake(r, COMMENT_WAKES[0]); await held.tick();
+        }
+        assert.strictEqual(prompts.length, 1, `the stopped request ran again (${prompts.length} runs)`);
+        assert.notStrictEqual(b.card.status, "done");
+        assert.ok(visible(b).some((c) => /stopped: Claude policy block/.test(c.body)));
+      });
+    }
+  }
+
   // An ask held on the seat's own card (slashbin_mcp_services#597): the hop names no person's card, and the person answers on this card.
   const heldAsk = ({ legacy = false, answer = "user", askInteraction = undefined, record_answer = { ok: true, operation: "record_answer", holder: { id: "agent-em" }, hops: [] } } = {}) => {
     const b = board({ by: { createdByAgentId: "agent-em" } });

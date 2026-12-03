@@ -73,5 +73,31 @@ check("a malformed setting is refused at load, naming it", () => {
   assert.throws(() => parseRunnerRefusal({ RUNNER_REFUSAL_BACKOFF_MINUTES: "0" }), /RUNNER_REFUSAL_BACKOFF_MINUTES/);
 });
 
+// Policy blocks. Shapes: platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/handle-streaming-refusals
+// and /build-with-claude/refusals-and-fallback; the CLI notice is the string in the installed 2.1.335 binary.
+const STOP_REFUSAL = JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Hello.." }], stop_reason: "refusal", stop_details: { type: "refusal", category: "cyber", explanation: "This request was declined because it could enable cyber harm." } } });
+const STOP_DETAILS_NULL = JSON.stringify({ stop_details: { type: "refusal", category: null, explanation: null } });
+const CLI_NOTICE = JSON.stringify({ type: "result", is_error: true, result: "This model's safeguards flagged this message. This sometimes happens with safe, normal conversations." });
+
+check("a policy block is a refusal: stop_reason refusal, stop_details refusal, the CLI's safeguards notice", () => {
+  for (const stdout of [STOP_REFUSAL, STOP_DETAILS_NULL, CLI_NOTICE, "Claude Opus 5.5\u2019s safeguards flagged this message."]) {
+    assert.ok(detectRefusal({ stdout }, DEFAULT_RULES, NOW), stdout);
+  }
+  assert.ok(detectRefusal({ stdout: "", stderr: STOP_REFUSAL }, DEFAULT_RULES, NOW));
+});
+
+check("prose, escaped quotes and other stop reasons that merely mention refusal or policy are not refusals", () => {
+  const quiet = [
+    "The model refused the request; see our usage policy.",
+    "refusal handling: set stop_reason to refusal when classifiers fire",
+    JSON.stringify({ type: "assistant", message: { stop_reason: "end_turn", content: [{ type: "text", text: "I added a refusal test" }] } }),
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: '{"stop_reason":"refusal"}' }] } }),
+    JSON.stringify({ stop_details: null, stop_reason: "max_tokens" }),
+    "Our safeguards flagged this message in the doc we are editing",
+    "policy violation in the lint config",
+  ];
+  for (const stdout of quiet) assert.strictEqual(detectRefusal({ stdout }, DEFAULT_RULES, NOW), undefined, stdout);
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -99,5 +99,27 @@ check("prose, escaped quotes and other stop reasons that merely mention refusal 
   for (const stdout of quiet) assert.strictEqual(detectRefusal({ stdout }, DEFAULT_RULES, NOW), undefined, stdout);
 });
 
+// The policy_block kind: classified apart from account limits (table tests).
+const { CLAUDE_POLICY_BLOCK_PATTERNS, CLAUDE_REFUSAL_PATTERNS: LIMIT_PATTERNS, createPolicyBlockCounter, parseRunnerRefusal: parseRules } = require("../lib/refusal");
+
+check("each policy pattern maps to kind policy_block; account-limit controls stay unkinded", () => {
+  for (const stdout of [STOP_REFUSAL, STOP_DETAILS_NULL, CLI_NOTICE, "Claude Opus 5.5\u2019s safeguards flagged this message."]) assert.strictEqual(detectRefusal({ stdout }, DEFAULT_RULES, NOW).kind, "policy_block", stdout);
+  assert.strictEqual(detectRefusal({ stdout: "", stderr: STOP_REFUSAL }, DEFAULT_RULES, NOW).kind, "policy_block");
+  for (const stdout of [JSON.stringify({ type: "result", is_error: true, api_error_status: 429 }), "You've hit your session limit \u00b7 resets 9am (America/Chicago)"]) assert.strictEqual(detectRefusal({ stdout }, DEFAULT_RULES, NOW).kind, undefined, stdout);
+  assert.strictEqual(detectRefusal({ stdout: `${STOP_REFUSAL}\nYou've hit your session limit` }, DEFAULT_RULES, NOW).kind, undefined, "an account limit in the same tail wins");
+  for (const p of CLAUDE_POLICY_BLOCK_PATTERNS) assert.ok(!LIMIT_PATTERNS.includes(p));
+});
+
+check("the burst threshold trips: 3 within 15 minutes across cards, not 3 spread wider, and it is config", () => {
+  const c = createPolicyBlockCounter();
+  assert.deepStrictEqual([c.record(NOW), c.record(NOW + 60_000), c.record(NOW + 120_000)], [false, false, true]);
+  const spread = createPolicyBlockCounter();
+  assert.deepStrictEqual([0, 1, 2, 3, 4].map((i) => spread.record(NOW + i * 10 * 60_000)), [false, false, false, false, false]);
+  const rules = parseRules({ RUNNER_POLICY_BLOCK_THRESHOLD: "2", RUNNER_POLICY_BLOCK_WINDOW_MINUTES: "5" });
+  assert.deepStrictEqual([rules.policyBlockThreshold, rules.policyBlockWindowMinutes], [2, 5]);
+  assert.deepStrictEqual([parseRules({}).policyBlockThreshold, parseRules({}).policyBlockWindowMinutes], [3, 15]);
+  assert.throws(() => parseRules({ RUNNER_POLICY_BLOCK_THRESHOLD: "0" }), /positive/);
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -24,7 +24,7 @@ const { isNonReply, isSyntheticMessage, nonReplyCorrection } = require("./lib/no
 const { isWakeJob, buildWakePrompt } = require("./lib/wake");
 const { signalRefusal, normalizeSignal, tokenMatches: bridgeTokenMatches } = require("./lib/bridge-signal");
 const { createOwnerAsks, createOwnerAskStore, announceAsk, announceGrantAsks, recoverUnsentAsks, answerAsk, routeReply, idsIn, replyContext, whichMessage } = require("./lib/owner-asks");
-const { parseRunnerRefusal, detectRefusal, DEFAULT_RULES: RUNNER_REFUSAL_DEFAULTS } = require("./lib/refusal");
+const { parseRunnerRefusal, detectRefusal, createPolicyBlockCounter, DEFAULT_RULES: RUNNER_REFUSAL_DEFAULTS } = require("./lib/refusal");
 const { parseRoutineRunner, createRoutineRunner } = require("./lib/routine-runner");
 const { parseAlertConfig, isAlert, createAlertQueue } = require("./lib/alert-runner");
 const { createPaperclipPoller, paperclipBoards, boardKeyEnvs, replyCollector, parseIntake, parseRewake, parseResolveOwn, resolveOwnRouteProblem } = require("./lib/paperclip");
@@ -2847,7 +2847,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
           : detectRefusal({ stdout: state.resultLine, stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL);
         if (refusal) {
           failure.refusal = refusal;
-          reqLog.warn({ code, reason: refusal.reason, resetAt: refusal.resetAtMs ? new Date(refusal.resetAtMs).toISOString() : null }, "Claude refused the run — a usage or rate limit, not a failure");
+          reqLog.warn({ code, reason: refusal.reason, resetAt: refusal.resetAtMs ? new Date(refusal.resetAtMs).toISOString() : null }, "Claude refused the run — a usage or rate limit or a policy block, not a failure");
         }
         reject(failure);
         return;
@@ -2864,7 +2864,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         failure.sessionStarted = Boolean(state.sessionId);
         failure.toolCalls = state.toolCalls;
         failure.producedText = fullResponse.trim().length > 0;
-        reqLog.warn({ code, reason: refusal.reason, resetAt: refusal.resetAtMs ? new Date(refusal.resetAtMs).toISOString() : null }, "Claude refused the run — a usage or rate limit, not a failure");
+        reqLog.warn({ code, reason: refusal.reason, resetAt: refusal.resetAtMs ? new Date(refusal.resetAtMs).toISOString() : null }, "Claude refused the run — a usage or rate limit or a policy block, not a failure");
         reject(failure);
         return;
       }
@@ -3875,6 +3875,7 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
       intake: BOARD_TRIGGERS.intake,
       rewake: BOARD_TRIGGERS.rewake,
       refusalBackoffMs: RUNNER_REFUSAL.backoffMinutes * 60_000,
+      policyBlocks: createPolicyBlockCounter({ threshold: RUNNER_REFUSAL.policyBlockThreshold, windowMinutes: RUNNER_REFUSAL.policyBlockWindowMinutes }),
       resolveOwn: BOARD_TRIGGERS.resolveOwn,
       // The runner gets what a board run's commands get: the same working
       // directory, the same environment, the same time limit.

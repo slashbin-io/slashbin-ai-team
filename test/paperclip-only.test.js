@@ -399,7 +399,7 @@ process.exitCode = ${R.exit};
 
     await check(`${R.name}: the refusal is recognised${R.stated ? ", with the reset it states" : ", waiting the back-off"}`, () => {
       assert.strictEqual(res.code, null, `exited ${res.code}\n${res.out.slice(-3000)}`);
-      assert.match(res.out, /Claude refused the run — a usage or rate limit, not a failure/);
+      assert.match(res.out, /Claude refused the run — a usage or rate limit or a policy block, not a failure/);
       assert.match(res.out, new RegExp(`Paperclip run refused by the runner[\\s\\S]*stated\\S*: ${R.stated}`));
     });
 

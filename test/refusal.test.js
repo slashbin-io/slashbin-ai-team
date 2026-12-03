@@ -73,5 +73,53 @@ check("a malformed setting is refused at load, naming it", () => {
   assert.throws(() => parseRunnerRefusal({ RUNNER_REFUSAL_BACKOFF_MINUTES: "0" }), /RUNNER_REFUSAL_BACKOFF_MINUTES/);
 });
 
+// Policy blocks. Shapes: platform.claude.com/docs/en/test-and-evaluate/strengthen-guardrails/handle-streaming-refusals
+// and /build-with-claude/refusals-and-fallback; the CLI notice is the string in the installed 2.1.335 binary.
+const STOP_REFUSAL = JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Hello.." }], stop_reason: "refusal", stop_details: { type: "refusal", category: "cyber", explanation: "This request was declined because it could enable cyber harm." } } });
+const STOP_DETAILS_NULL = JSON.stringify({ stop_details: { type: "refusal", category: null, explanation: null } });
+const CLI_NOTICE = JSON.stringify({ type: "result", is_error: true, result: "This model's safeguards flagged this message. This sometimes happens with safe, normal conversations." });
+
+check("a policy block is a refusal: stop_reason refusal, stop_details refusal, the CLI's safeguards notice", () => {
+  for (const stdout of [STOP_REFUSAL, STOP_DETAILS_NULL, CLI_NOTICE, "Claude Opus 5.5\u2019s safeguards flagged this message."]) {
+    assert.ok(detectRefusal({ stdout }, DEFAULT_RULES, NOW), stdout);
+  }
+  assert.ok(detectRefusal({ stdout: "", stderr: STOP_REFUSAL }, DEFAULT_RULES, NOW));
+});
+
+check("prose, escaped quotes and other stop reasons that merely mention refusal or policy are not refusals", () => {
+  const quiet = [
+    "The model refused the request; see our usage policy.",
+    "refusal handling: set stop_reason to refusal when classifiers fire",
+    JSON.stringify({ type: "assistant", message: { stop_reason: "end_turn", content: [{ type: "text", text: "I added a refusal test" }] } }),
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: '{"stop_reason":"refusal"}' }] } }),
+    JSON.stringify({ stop_details: null, stop_reason: "max_tokens" }),
+    "Our safeguards flagged this message in the doc we are editing",
+    "policy violation in the lint config",
+  ];
+  for (const stdout of quiet) assert.strictEqual(detectRefusal({ stdout }, DEFAULT_RULES, NOW), undefined, stdout);
+});
+
+// The policy_block kind: classified apart from account limits (table tests).
+const { CLAUDE_POLICY_BLOCK_PATTERNS, CLAUDE_REFUSAL_PATTERNS: LIMIT_PATTERNS, createPolicyBlockCounter, parseRunnerRefusal: parseRules } = require("../lib/refusal");
+
+check("each policy pattern maps to kind policy_block; account-limit controls stay unkinded", () => {
+  for (const stdout of [STOP_REFUSAL, STOP_DETAILS_NULL, CLI_NOTICE, "Claude Opus 5.5\u2019s safeguards flagged this message."]) assert.strictEqual(detectRefusal({ stdout }, DEFAULT_RULES, NOW).kind, "policy_block", stdout);
+  assert.strictEqual(detectRefusal({ stdout: "", stderr: STOP_REFUSAL }, DEFAULT_RULES, NOW).kind, "policy_block");
+  for (const stdout of [JSON.stringify({ type: "result", is_error: true, api_error_status: 429 }), "You've hit your session limit \u00b7 resets 9am (America/Chicago)"]) assert.strictEqual(detectRefusal({ stdout }, DEFAULT_RULES, NOW).kind, undefined, stdout);
+  assert.strictEqual(detectRefusal({ stdout: `${STOP_REFUSAL}\nYou've hit your session limit` }, DEFAULT_RULES, NOW).kind, undefined, "an account limit in the same tail wins");
+  for (const p of CLAUDE_POLICY_BLOCK_PATTERNS) assert.ok(!LIMIT_PATTERNS.includes(p));
+});
+
+check("the burst threshold trips: 3 within 15 minutes across cards, not 3 spread wider, and it is config", () => {
+  const c = createPolicyBlockCounter();
+  assert.deepStrictEqual([c.record(NOW), c.record(NOW + 60_000), c.record(NOW + 120_000)], [false, false, true]);
+  const spread = createPolicyBlockCounter();
+  assert.deepStrictEqual([0, 1, 2, 3, 4].map((i) => spread.record(NOW + i * 10 * 60_000)), [false, false, false, false, false]);
+  const rules = parseRules({ RUNNER_POLICY_BLOCK_THRESHOLD: "2", RUNNER_POLICY_BLOCK_WINDOW_MINUTES: "5" });
+  assert.deepStrictEqual([rules.policyBlockThreshold, rules.policyBlockWindowMinutes], [2, 5]);
+  assert.deepStrictEqual([parseRules({}).policyBlockThreshold, parseRules({}).policyBlockWindowMinutes], [3, 15]);
+  assert.throws(() => parseRules({ RUNNER_POLICY_BLOCK_THRESHOLD: "0" }), /positive/);
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

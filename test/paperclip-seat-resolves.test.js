@@ -855,6 +855,72 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     assert.strictEqual(prompts.length, 2, "not run again after the back-off");
   });
 
+  // A Claude policy block is not an account limit: it stops only the card that hit it (a visible note, no retry) and
+  // pauses nothing; a burst of them (RUNNER_POLICY_BLOCK_*) escalates to the shared pause.
+  const blocked = () => Object.assign(new Error("Claude refused the run: stop_reason refusal"), { refusal: { kind: "policy_block", reason: '{"stop_reason":"refusal"}' } });
+  await check("one policy block stops that card with a visible note, is not retried, and sets no shared pause", async () => {
+    const b = board();
+    const now = Date.parse("2026-11-05T06:00:00Z");
+    const seat = seatOn(b, { refusalBackoffMs: 10 * 60_000, clock: () => now, policyBlocks: { record: () => false } });
+    const prompts = [];
+    await seat(async (p) => { prompts.push(p); throw blocked(); }).tick();
+    assert.strictEqual(prompts.length, 1);
+    assert.ok(visible(b).some((c) => /stopped: Claude policy block/.test(c.body)), `no note: ${JSON.stringify(b.writes)}`);
+    await seat(async (p) => { prompts.push(p); return "Done.\nPAPERCLIP-OUTCOME: done"; }).tick();
+    assert.strictEqual(prompts.length, 1, "the same request was run again");
+  });
+
+  await check("the policy-block burst threshold trips the shared pause, and the card that tripped it is still stopped with its note", async () => {
+    const b = board();
+    let now = Date.parse("2026-11-05T06:00:00Z");
+    const seat = seatOn(b, { refusalBackoffMs: 10 * 60_000, clock: () => now, policyBlocks: { record: () => true } });
+    const prompts = [];
+    const answer = async (p) => { prompts.push(p); throw blocked(); };
+    await seat(answer).tick();
+    assert.strictEqual(prompts.length, 1);
+    assert.ok(visible(b).some((c) => /stopped: Claude policy block/.test(c.body)), `no note: ${JSON.stringify(b.writes)}`);
+    now += 9 * 60_000;
+    await seat(answer).tick();
+    assert.strictEqual(prompts.length, 1, "run again inside the pause");
+    now += 2 * 60_000;
+    await seat(async (p) => { prompts.push(p); return "Released.\nPAPERCLIP-OUTCOME: done"; }).tick();
+    assert.strictEqual(prompts.length, 1, "the stopped card was run again once the pause lifted");
+  });
+
+  await check("a stopped card is not re-woken by a revisit and stays stopped across a restart", async () => {
+    const b = board();
+    const now = Date.parse("2026-11-05T06:00:00Z");
+    const seat = seatOn(b, { refusalBackoffMs: 10 * 60_000, clock: () => now, policyBlocks: { record: () => false } });
+    const prompts = [];
+    await seat(async (p) => { prompts.push(p); throw blocked(); }).tick();
+    for (let i = 0; i < 3; i++) await seat(async (p) => { prompts.push(p); return "Done.\nPAPERCLIP-OUTCOME: done"; }).tick();
+    assert.strictEqual(prompts.length, 1, "the stopped card ran again");
+  });
+
+  // Successive unchanged wakes: the first is answered by the seat's own acknowledgement ("Nothing has changed since my
+  // last answer"), which becomes the latest comment. It must not erase the stop (TL#195 R1-R8).
+  for (const [cfgName, cfg] of [["PAPERCLIP_REWAKE=2", { rewake: 2 }], ["resolveOwn, route, rewake off", { resolveOwn: true, ...ROUTE }]]) {
+    for (const recreated of [false, true]) {
+      await check(`a policy-stopped card stays stopped across unchanged wakes (${cfgName}, ${recreated ? "recreated" : "retained"} poller): one model run`, async () => {
+        const b = board({ by: { createdByAgentId: "agent-em" } });
+        const now = Date.parse("2026-11-05T06:00:00Z");
+        const seat = seatOn(b, { refusalBackoffMs: 10 * 60_000, clock: () => now, policyBlocks: { record: () => false }, ...cfg });
+        const prompts = [];
+        const answer = async (p) => { prompts.push(p); if (prompts.length === 1) throw blocked(); return "Done.\nPAPERCLIP-OUTCOME: done"; };
+        let held = seat(answer);
+        b.wake("r1"); await held.tick();
+        assert.strictEqual(prompts.length, 1);
+        for (const r of ["r2", "r3", "r4", "r5", "r6"]) {
+          if (recreated) held = seat(answer);
+          b.wake(r, COMMENT_WAKES[0]); await held.tick();
+        }
+        assert.strictEqual(prompts.length, 1, `the stopped request ran again (${prompts.length} runs)`);
+        assert.notStrictEqual(b.card.status, "done");
+        assert.ok(visible(b).some((c) => /stopped: Claude policy block/.test(c.body)));
+      });
+    }
+  }
+
   // An ask held on the seat's own card (slashbin_mcp_services#597): the hop names no person's card, and the person answers on this card.
   const heldAsk = ({ legacy = false, answer = "user", askInteraction = undefined, record_answer = { ok: true, operation: "record_answer", holder: { id: "agent-em" }, hops: [] } } = {}) => {
     const b = board({ by: { createdByAgentId: "agent-em" } });

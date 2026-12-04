@@ -421,6 +421,29 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
     });
   }
 
+  // Tech Lead round 3, R1-R4: with every routine worker taken, a named card keeps its wake.
+  for (const type of ["heartbeat.run.queued", "heartbeat.run.status"]) {
+    await check(`R3 ${type}: both routine workers held, a named card gets a fresh read after release, before the window expires`, async () => {
+      let t = 1000;
+      const cards = () => ["r1", "r2"].map((id) => ({ id, identifier: id.toUpperCase(), status: "blocked", updatedAt: "2026-12-04T10:00:00Z", assigneeAgentId: ME.id }));
+      const runGates = {};
+      const { poller, runs } = boardPoller({ cards, now: () => t, routine: ["r1", "r2"], runGates });
+      const n = (id) => runs().filter((x) => x === id).length;
+      const g1 = runGate(), g2 = runGate(); runGates.r1 = g1; runGates.r2 = g2;
+      await poller.tick("poll");
+      await g1.at; await g2.at;          // both default workers hold pre-event reads
+      await poller.tick(type, "r1");     // a new run on r1; status and updatedAt unchanged
+      g1.open(); g2.open();
+      for (let i = 0; i < 50 && n("r1") < 2; i++) { await poller.idle(); await tickOf(); }
+      assert.strictEqual(n("r1"), 2, "a fresh post-event read of r1, without another wake or 300000 ms");
+      assert.strictEqual(n("r2"), 1, "the wake stays on its card");
+      await poller.tick("reconcile"); await poller.idle();
+      assert.deepStrictEqual([n("r1"), n("r2")], [2, 1], "both read after their last event: quiet");
+      t += 300000; await poller.tick("reconcile"); await poller.idle();
+      assert.deepStrictEqual([n("r1"), n("r2")], [3, 2], "the window is still bounded");
+    });
+  }
+
   // Tech Lead round 2, S3: a failed read is not recorded as quiet.
   await check("R2.2: a blocked card whose read failed is not skipped by the next reconcile, in either lane", async () => {
     const cards = () => ["rb", "ob"].map((id) => ({ id, identifier: id.toUpperCase(), status: "blocked", updatedAt: "2026-12-04T10:00:00Z", assigneeAgentId: ME.id }));

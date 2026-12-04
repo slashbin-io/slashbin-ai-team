@@ -13,7 +13,7 @@ const { createWriteStream } = require("fs");
 const pino = require("pino");
 const summarizeCore = require("./lib/summarize-core");
 const { createChannelState } = require("./lib/channel-state");
-const { createPaperclipStore } = require("./lib/paperclip-state");
+const { createPaperclipStore, openStateWithRetry } = require("./lib/paperclip-state");
 const { stallMessages } = require("./lib/stall-message");
 const { budgetContext, clampArgs, DEFAULT_CONTEXT_MAX_BYTES } = require("./lib/argv-budget");
 const { buildRunEnv, resolvePermissionMode, VALID_MODES, attachmentReadRule, summarizerArgs, PRIVATE_MEMORY_ENV, boardAccessKey, boardRunKind, privateMemoryDeny, boardArgs, boardSettings, boardCwdDenied, boardSecretFiles, boardHistoryDenied, resolveBoardPolicy, boardPolicyProblems, boardEngineeringRules, discordCredential, MIN_CREDENTIAL_CHARS, expand: expandPath } = require("./lib/permission-mode");
@@ -3852,7 +3852,8 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
   // A served board that names no configured board leaves every hand-off a direct write; say so.
   if (process.env.PAPERCLIP_ESCALATE_URL && process.env.PAPERCLIP_ESCALATE_BOARD && !escalateBoard(PAPERCLIP_BOARDS))
     log.warn({ board: process.env.PAPERCLIP_ESCALATE_BOARD }, "PAPERCLIP_ESCALATE_BOARD matches no board; hand-offs stay direct writes");
-  for (const board of PAPERCLIP_BOARDS) {
+  // Each board starts on its own, so one board waiting on its state never holds the others back.
+  await Promise.all(PAPERCLIP_BOARDS.map(async (board) => {
     const pLog = log.child({ component: "paperclip", ...(board.id ? { board: board.id } : {}) });
     const { promptChannel, escalation } = board;
     // The first board keeps the names it has always had, so its answered asks
@@ -3864,17 +3865,11 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
     // The poller refuses PAPERCLIP_RESOLVE_OWN with no route; a board that has none is left off, the others run.
     if (BOARD_TRIGGERS.resolveOwn && !escalate && !escalation.escalateTo) {
       pLog.error({ board: board.id ?? null }, "PAPERCLIP_RESOLVE_OWN is on, but this board has no escalate action and no escalateTo — its board tasks are off");
-      continue;
+      return;
     }
     // The bridge state lives in the company record, sharded by card; the old local file seeds it once.
-    const stateStore = createPaperclipStore({ store: channelState.store, bot: BOT_NAME, name: tag, legacyFile: join(STATE_DIR, `${tag}.json`), log: pLog });
-    let stateOpen = false;
-    try { stateOpen = await stateStore.open(); } catch (err) { pLog.error({ err: err.message }, "Paperclip state unreadable"); }
-    if (!stateOpen) {
-      // Stay off rather than forget what was answered. Discord is unaffected.
-      pLog.error("Paperclip state not readable from the company record — board tasks are off until it is");
-      continue;
-    }
+    // Until it opens the board stays off rather than forget what was answered; Discord is unaffected.
+    const stateStore = await openStateWithRetry(() => createPaperclipStore({ store: channelState.store, bot: BOT_NAME, name: tag, legacyFile: join(STATE_DIR, `${tag}.json`), log: pLog }), { log: pLog });
     const poller = createPaperclipPoller({
       url: board.url,
       apiKey: board.apiKey,
@@ -4009,7 +4004,7 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
       reconcileMs: envInt("PAPERCLIP_RECONCILE_MS", 60000, { min: 5000 }),
     });
     pLog.info({ url: board.url, promptChannel: promptChannel ?? null, events: eventsOn ? "on" : "off" }, "Paperclip connector on");
-  }
+  }));
 })().catch((err) => log.error({ err: err.message }, "Paperclip boards failed to start"));
 
 // --- Process error handlers ---

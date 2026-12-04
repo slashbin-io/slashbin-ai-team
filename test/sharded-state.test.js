@@ -9,7 +9,7 @@ const os = require("os");
 const assert = require("assert");
 const { startReceiver } = require("./fake-receiver");
 const { ScheduleStore } = require("../lib/schedule-store");
-const { createPaperclipStore, splitState, joinState } = require("../lib/paperclip-state");
+const { createPaperclipStore, openStateWithRetry, splitState, joinState } = require("../lib/paperclip-state");
 const { ShardedRecord } = require("../lib/sharded-record");
 const { createOwnerAsks, createOwnerAskStore, announceAsk, recoverUnsentAsks, askMessage } = require("../lib/owner-asks");
 
@@ -100,6 +100,34 @@ const bigState = (n) => {
     assert.strictEqual(await createPaperclipStore({ store: mkStore(down), bot: "b", name: "seed", log: quiet }).open(), false);
     const bad = join(dir, "bad.json"); writeFileSync(bad, "{not json");
     assert.strictEqual(await createPaperclipStore({ store: mkStore(), bot: "b", name: "fresh-bad", legacyFile: bad, log: quiet }).open(), false);
+  });
+
+  await check("a board whose state is unreadable at boot retries with a fresh store and opens once the record answers", async () => {
+    let up = false; const made = [], waits = [];
+    const s = await openStateWithRetry(() => {
+      const st = createPaperclipStore({ store: up ? mkStore() : mkStore(down), bot: "b", name: "retry", log: quiet });
+      made.push(st); return st;
+    }, { log: quiet, delays: [5, 15], repeatMs: 300, sleep: async (ms) => { waits.push(ms); if (waits.length === 3) up = true; } });
+    assert.strictEqual(made.length, 4, "three failed opens, then one that succeeds");
+    assert.deepStrictEqual(waits, [5, 15, 300], "bounded backoff, then a steady repeat");
+    assert.strictEqual(s, made[3], "the store that opened, never one a failed open closed for good");
+    s.write(bigState(2));
+    assert.strictEqual(await s.record.flush(), true, "the opened store writes to the record");
+  });
+
+  await check("a throwing open is retried the same way and never rejects the board start", async () => {
+    let n = 0;
+    const good = createPaperclipStore({ store: mkStore(), bot: "b", name: "throws", log: quiet });
+    const s = await openStateWithRetry(() => (++n < 3 ? { open: async () => { throw new Error("boom"); } } : good),
+      { log: quiet, sleep: async () => {} });
+    assert.strictEqual(n, 3); assert.strictEqual(s, good);
+  });
+
+  await check("bot.js starts every board on its own and waits for its state instead of leaving the board off", () => {
+    const bot = readFileSync(join(__dirname, "..", "bot.js"), "utf8");
+    assert.match(bot, /await Promise\.all\(PAPERCLIP_BOARDS\.map\(async \(board\) => \{/);
+    assert.match(bot, /const stateStore = await openStateWithRetry\(\(\) => createPaperclipStore\(/);
+    assert.ok(!/stateOpen/.test(bot), "no one-shot open left behind");
   });
 
   await check("a write while the record is down stays queued, never throws, and goes out on the next flush", async () => {

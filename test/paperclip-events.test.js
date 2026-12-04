@@ -209,8 +209,9 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
       }
       throw new Error(`unexpected ${path}`);
     };
-    const dir = mkdtempSync(join(tmpdir(), "pc-events-"));
-    const poller = createPaperclipPoller({ url: "https://board.example.com", apiKey: "k", stateFile: join(dir, "s.json"), answer: async () => "", log: silent, fetch });
+    let saved = null;
+    const stateStore = { read: () => saved, write: (v) => { saved = v; }, getDoc: () => null, putDoc() {}, flush: async () => true };
+    const poller = createPaperclipPoller({ url: "https://board.example.com", apiKey: "k", stateStore, answer: async () => "", log: silent, fetch });
     const first = poller.tick("poll");
     await tickOf();
     await poller.tick("heartbeat.run.queued");
@@ -223,6 +224,117 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
     await poller.tick("poll");
     assert.strictEqual(inboxReads, 5);
     assert.deepStrictEqual(await poller.whoami(), ME);
+  });
+
+  await check("an event naming its card passes the card as a second arg; one without passes null", async () => {
+    const wakes = [];
+    const { made, FakeSocket } = fakeSockets();
+    const ev = createLiveEvents({ url: "https://board.example.com/", apiKey: "k", whoami: async () => ME, log: silent, WebSocket: FakeSocket,
+      onWake: (...a) => wakes.push(a), setTimer: clock().setTimer, clearTimer: clock().clearTimer, random: () => 0.5 });
+    ev.start(); await tickOf(); made[0].emit("open"); wakes.length = 0;
+    const send = (e) => made[0].emit("message", Buffer.from(JSON.stringify(e)));
+    send({ type: "heartbeat.run.status", payload: { agentId: "agent-1", issueId: "c-9" } });
+    send({ type: "heartbeat.run.queued", payload: { agentId: "agent-1" } });
+    send({ type: "heartbeat.run.queued", payload: { agentId: "agent-1", issueId: 42 } });
+    assert.deepStrictEqual(wakes, [["heartbeat.run.status", "c-9"], ["heartbeat.run.queued", null], ["heartbeat.run.queued", null]]);
+    ev.stop();
+  });
+
+  await check("startBoard ticks reconcile while events are live, poll otherwise", async () => {
+    let state = null;
+    const events = { start() {}, stop() {}, state: () => state };
+    const c = clock();
+    const ticks = [];
+    const board = startBoard({ tick: async (r) => ticks.push(r), events, pollMs: 15000, reconcileMs: 60000, setTimer: c.setTimer, clearTimer: c.clearTimer });
+    c.fire(); await tickOf();
+    state = LIVE;
+    c.fire(); await tickOf();
+    state = RECONNECTING;
+    c.fire(); await tickOf();
+    assert.deepStrictEqual(ticks, ["poll", "reconcile", "poll"]);
+    board.stop();
+  });
+
+  /** A real poller over a fake board: every /runs read recorded. */
+  function boardPoller({ cards, gates = {}, now = () => 0 }) {
+    const reads = [];
+    let inboxReads = 0;
+    const fetch = async (url, init) => {
+      const path = url.replace(/^.*\/api/, "");
+      const body = (v) => ({ ok: true, text: async () => JSON.stringify(v) });
+      if (path === "/agents/me") return body(ME);
+      if (path === "/agents/me/inbox-lite") { const n = inboxReads++; if (gates[n]) await gates[n]; return body(cards()); }
+      if (/\/runs$/.test(path)) { reads.push(path); return body([]); }
+      if ((init?.method ?? "GET") === "GET") return body([]);
+      throw new Error(`unexpected ${path}`);
+    };
+    let saved = null; const docs = new Map();
+    const stateStore = { read: () => saved, write: (v) => { saved = v; }, getDoc: (k) => docs.get(k) ?? null, putDoc: (k, v) => { docs.set(k, v); }, flush: async () => true };
+    const poller = createPaperclipPoller({ url: "https://board.example.com", apiKey: "k", stateStore, answer: async () => "", log: process.env.DBG ? { ...silent, warn: console.log, error: console.log } : silent, fetch, clock: now });
+    const runs = () => reads.map((p) => p.split("/")[2]);
+    return { poller, runs };
+  }
+  const todo = (...ids) => () => ids.map((id) => ({ id, identifier: id.toUpperCase(), status: "todo", assigneeAgentId: ME.id }));
+
+  await check("a wake naming a card handles that card alone; a poll handles the whole inbox", async () => {
+    const { poller, runs } = boardPoller({ cards: todo("c-1", "c-2", "c-3") });
+    await poller.tick("heartbeat.run.status", "c-2");
+    assert.deepStrictEqual(runs(), ["c-2"]);
+    await poller.tick("poll");
+    assert.deepStrictEqual(runs().slice(1).sort(), ["c-1", "c-2", "c-3"]);
+  });
+
+  await check("scoped wakes during a busy pass are owed once, with the union of their cards", async () => {
+    let release; const gate = new Promise((r) => { release = r; });
+    const { poller, runs } = boardPoller({ cards: todo("c-1", "c-2", "c-3", "c-4"), gates: { 0: gate } });
+    const first = poller.tick("poll");
+    await tickOf();
+    await poller.tick("heartbeat.run.status", "c-2");
+    await poller.tick("heartbeat.run.queued", "c-3");
+    await poller.tick("heartbeat.run.status", "c-2");
+    release(); await first;
+    assert.deepStrictEqual(runs(), ["c-1", "c-2", "c-3", "c-4", "c-2", "c-3"], "one full pass, then one pass over c-2 and c-3 only");
+  });
+
+  await check("an unscoped wake among the owed ones makes the owed pass cover the whole inbox", async () => {
+    let release; const gate = new Promise((r) => { release = r; });
+    const { poller, runs } = boardPoller({ cards: todo("c-1", "c-2", "c-3"), gates: { 0: gate } });
+    const first = poller.tick("poll");
+    await tickOf();
+    await poller.tick("heartbeat.run.status", "c-2");
+    await poller.tick("connected");
+    release(); await first;
+    assert.strictEqual(runs().length, 6, "two full passes");
+    await poller.tick("heartbeat.run.status", "c-1");
+    assert.deepStrictEqual(runs().slice(6), ["c-1"], "the scope is spent: a later scoped wake is not widened");
+  });
+
+  await check("a blocked card unchanged since it was handled is skipped by a reconcile, for 5 minutes; a poll or a change reads it", async () => {
+    let t = 1000, stamp = "2026-12-04T10:00:00Z";
+    const cards = () => [{ id: "b-1", identifier: "B1", status: "blocked", updatedAt: stamp, assigneeAgentId: ME.id },
+      { id: "c-1", identifier: "C1", status: "todo", assigneeAgentId: ME.id }];
+    const { poller, runs } = boardPoller({ cards, now: () => t });
+    const count = (id) => runs().filter((x) => x === id).length;
+    await poller.tick("poll");
+    assert.strictEqual(count("b-1"), 1);
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 1, "unchanged blocked card skipped");
+    assert.strictEqual(count("c-1"), 2, "a todo card is not skipped");
+    await poller.tick("poll");
+    assert.strictEqual(count("b-1"), 2, "a poll still reads it");
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 2);
+    stamp = "2026-12-04T10:01:00Z";
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 3, "a changed updatedAt is read");
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 3);
+    t += 299999;
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 3, "still inside the sweep window");
+    t += 1;
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 4, "300000 ms on the clock: read again");
   });
 
   await check("an extra board's events must be a boolean; false is kept, unset inherits", () => {

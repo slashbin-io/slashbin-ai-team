@@ -256,7 +256,7 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
   });
 
   /** A real poller over a fake board: every /runs read recorded. */
-  function boardPoller({ cards, gates = {}, now = () => 0, routine = [], runGates = {} }) {
+  function boardPoller({ cards, gates = {}, now = () => 0, routine = [], runGates = {}, runFails = {} }) {
     const reads = [];
     let inboxReads = 0;
     const fetch = async (url, init) => {
@@ -269,6 +269,7 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
         reads.push(path);
         const id = path.split("/")[2], g = runGates[id];
         if (g) { delete runGates[id]; g.reached(); await g.wait; }
+        if (runFails[id]) { runFails[id]--; return { ok: false, status: 502, text: async () => "bad gateway" }; }
         return body([]);
       }
       if ((init?.method ?? "GET") === "GET") return body([]);
@@ -399,6 +400,38 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
     stamp = "2026-12-04T10:01:00Z"; await go("reconcile"); both(3, "a changed updatedAt is read");
     await go("poll"); both(4, "a fallback poll reads");
     await go("heartbeat.run.status", "rb"); await go("heartbeat.run.status", "ob"); both(5, "an explicit event reads");
+  });
+
+  // Tech Lead round 2, R1: a named routine card whose handler is in flight is read again after it is let go.
+  for (const type of ["heartbeat.run.queued", "heartbeat.run.status"]) {
+    await check(`R2.1 ${type}: a named card in flight gets a fresh read after its handler releases, before the window expires`, async () => {
+      const t = 1000;
+      const cards = () => [{ id: "rb", identifier: "RB", status: "blocked", updatedAt: "2026-12-04T10:00:00Z", assigneeAgentId: ME.id }];
+      const runGates = {};
+      const { poller, runs } = boardPoller({ cards, now: () => t, routine: ["rb"], runGates });
+      const g = runGate(); runGates.rb = g;
+      await poller.tick("poll");
+      await g.at;                       // the pre-event read is held
+      await poller.tick(type, "rb");    // the event lands while it is in flight
+      g.open();
+      for (let i = 0; i < 50 && runs().length < 2; i++) { await poller.idle(); await tickOf(); }
+      assert.strictEqual(runs().length, 2, "a fresh post-event read, without waiting 300000 ms");
+      await poller.tick("reconcile"); await poller.idle();
+      assert.strictEqual(runs().length, 2, "and then it is quiet again");
+    });
+  }
+
+  // Tech Lead round 2, S3: a failed read is not recorded as quiet.
+  await check("R2.2: a blocked card whose read failed is not skipped by the next reconcile, in either lane", async () => {
+    const cards = () => ["rb", "ob"].map((id) => ({ id, identifier: id.toUpperCase(), status: "blocked", updatedAt: "2026-12-04T10:00:00Z", assigneeAgentId: ME.id }));
+    const { poller, runs } = boardPoller({ cards, now: () => 1000, routine: ["rb"], runFails: { rb: 1, ob: 1 } });
+    const n = (id) => runs().filter((x) => x === id).length;
+    await poller.tick("poll"); await poller.idle();
+    assert.deepStrictEqual([n("rb"), n("ob")], [1, 1], "first reads fail");
+    await poller.tick("reconcile"); await poller.idle();
+    assert.deepStrictEqual([n("rb"), n("ob")], [2, 2], "a failed read leaves the card unrecorded: reconcile reads it");
+    await poller.tick("reconcile"); await poller.idle();
+    assert.deepStrictEqual([n("rb"), n("ob")], [2, 2], "after a good read it is quiet");
   });
 
   await check("an extra board's events must be a boolean; false is kept, unset inherits", () => {

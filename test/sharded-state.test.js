@@ -478,6 +478,23 @@ const bigState = (n) => {
     }
   });
 
+  await check("a 64-bucket open keeps at most MAX_IN_FLIGHT requests in flight, and queueing never spends a request's timeout", async () => {
+    const { limiter, MAX_IN_FLIGHT } = require("../lib/schedule-store");
+    let active = 0, peak = 0;
+    // Each read takes 30 ms and honours its abort signal; the timeout is 50 ms, so 64 reads all sent at once
+    // through a 4-slot queue (~480 ms) pass only if waiting for a slot does not count against the timeout.
+    const fetchImpl = (_url, { signal }) => new Promise((resolve, reject) => {
+      active++; peak = Math.max(peak, active);
+      const t = setTimeout(() => { active--; resolve({ status: 404, ok: false, text: async () => "" }); }, 30);
+      signal.addEventListener("abort", () => { clearTimeout(t); active--; reject(Object.assign(new Error("timeout"), { name: "TimeoutError" })); });
+    });
+    const store = new ScheduleStore({ env: rec.env, bot: "team-bot", log: quiet, timeoutMs: 50, fetchImpl, limit: limiter(MAX_IN_FLIGHT) });
+    const record = new ShardedRecord({ store, bot: "team-bot", name: "bounded", log: quiet });
+    assert.strictEqual(await record.open(), true);
+    assert.ok(peak <= MAX_IN_FLIGHT, `peak ${peak} in flight`);
+    assert.strictEqual(peak, MAX_IN_FLIGHT);
+  });
+
   await rec.close();
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

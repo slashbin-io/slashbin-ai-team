@@ -258,13 +258,15 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
   /** A real poller over a fake board: every /runs read recorded. */
   function boardPoller({ cards, gates = {}, now = () => 0, routine = [], runGates = {}, runFails = {} }) {
     const reads = [];
-    let inboxReads = 0;
+    let inboxReads = 0, routineReads = 0;
     const fetch = async (url, init) => {
       const path = url.replace(/^.*\/api/, "");
       const body = (v) => ({ ok: true, text: async () => JSON.stringify(v) });
       if (path === "/agents/me") return body(ME);
-      if (path === "/agents/me/inbox-lite") { const n = inboxReads++; if (gates[n]) await gates[n]; return body(cards()); }
-      if (path.includes("originKind=routine_execution")) return body(cards().filter((c) => routine.includes(c.id)).map((c) => ({ ...c, originKind: "routine_execution" })));
+      if (path === "/agents/me/inbox-lite") { const n = inboxReads++;
+        if (n >= 200) return new Promise(() => {}); /* a runaway read loop parks here, so its test fails instead of spinning */
+        if (gates[n]) await gates[n]; return body(cards()); }
+      if (path.includes("originKind=routine_execution")) return routineReads++, body(cards().filter((c) => routine.includes(c.id)).map((c) => ({ ...c, originKind: "routine_execution" })));
       if (/\/runs$/.test(path)) {
         reads.push(path);
         const id = path.split("/")[2], g = runGates[id];
@@ -279,7 +281,7 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
     const stateStore = { read: () => saved, write: (v) => { saved = v; }, getDoc: (k) => docs.get(k) ?? null, putDoc: (k, v) => { docs.set(k, v); }, flush: async () => true };
     const poller = createPaperclipPoller({ url: "https://board.example.com", apiKey: "k", stateStore, answer: async () => "", log: process.env.DBG ? { ...silent, warn: console.log, error: console.log } : silent, fetch, clock: now });
     const runs = () => reads.map((p) => p.split("/")[2]);
-    return { poller, runs };
+    return { poller, runs, boardReads: () => [inboxReads, routineReads] };
   }
   const todo = (...ids) => () => ids.map((id) => ({ id, identifier: id.toUpperCase(), status: "todo", assigneeAgentId: ME.id }));
 
@@ -441,6 +443,38 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
       assert.deepStrictEqual([n("r1"), n("r2")], [2, 1], "both read after their last event: quiet");
       t += 300000; await poller.tick("reconcile"); await poller.idle();
       assert.deepStrictEqual([n("r1"), n("r2")], [3, 2], "the window is still bounded");
+    });
+  }
+
+  // Tech Lead round 4, R1/R2/R7/R8: waiting for a routine worker reads nothing.
+  for (const type of ["heartbeat.run.queued", "heartbeat.run.status"]) {
+    await check(`R4 ${type}: overlapping named wakes, serial pass busy and both workers held, settle; release reads both targets`, async () => {
+      const live = ["o", "r1", "r2"];
+      const cards = () => live.map((id) => ({ id, identifier: id.toUpperCase(), status: "todo", assigneeAgentId: ME.id }));
+      const runGates = {}, lane = runGate();
+      const { poller, runs, boardReads } = boardPoller({ cards, routine: ["r1", "r2", "r3", "r4"], runGates, gates: { 1: lane.wait } });
+      const n = (id) => runs().filter((x) => x === id).length;
+      const go = runGate(), g1 = runGate(), g2 = runGate(); Object.assign(runGates, { o: go, r1: g1, r2: g2 });
+      const first = poller.tick("poll");
+      await go.at; await g1.at; await g2.at;   // the serial pass and both default workers are held
+      live.push("r3", "r4");                    // new runs expose two more routine cards
+      const w3 = poller.tick(type, "r3");      // its lane read is held...
+      await tickOf();
+      await poller.tick(type, "r4");           // ...so this wake overlaps it
+      lane.open(); await w3;
+      for (let i = 0; i < 20; i++) await tickOf();
+      const settled = boardReads();
+      for (let i = 0; i < 200; i++) await tickOf();
+      assert.deepStrictEqual(boardReads(), settled, "no board reads while every worker is taken");
+      assert.ok(settled[0] <= 4, `bounded inbox reads before release (${settled[0]})`);
+      assert.deepStrictEqual([n("r3"), n("r4")], [0, 0], "the targets wait for a worker");
+      g1.open(); g2.open();
+      for (let i = 0; i < 50 && (n("r3") < 1 || n("r4") < 1); i++) { await poller.idle(); await tickOf(); }
+      assert.deepStrictEqual([n("r3"), n("r4")], [1, 1], "releasing capacity reads both targets");
+      go.open(); await first; await poller.idle();
+      const after = boardReads();
+      for (let i = 0; i < 200; i++) await tickOf();
+      assert.deepStrictEqual(boardReads(), after, "and then the board is quiet");
     });
   }
 

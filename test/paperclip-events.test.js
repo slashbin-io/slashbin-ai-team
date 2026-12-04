@@ -209,8 +209,9 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
       }
       throw new Error(`unexpected ${path}`);
     };
-    const dir = mkdtempSync(join(tmpdir(), "pc-events-"));
-    const poller = createPaperclipPoller({ url: "https://board.example.com", apiKey: "k", stateFile: join(dir, "s.json"), answer: async () => "", log: silent, fetch });
+    let saved = null;
+    const stateStore = { read: () => saved, write: (v) => { saved = v; }, getDoc: () => null, putDoc() {}, flush: async () => true };
+    const poller = createPaperclipPoller({ url: "https://board.example.com", apiKey: "k", stateStore, answer: async () => "", log: silent, fetch });
     const first = poller.tick("poll");
     await tickOf();
     await poller.tick("heartbeat.run.queued");
@@ -223,6 +224,271 @@ function seat({ c = clock(), whoami = async () => ME } = {}) {
     await poller.tick("poll");
     assert.strictEqual(inboxReads, 5);
     assert.deepStrictEqual(await poller.whoami(), ME);
+  });
+
+  await check("an event naming its card passes the card as a second arg; one without passes null", async () => {
+    const wakes = [];
+    const { made, FakeSocket } = fakeSockets();
+    const ev = createLiveEvents({ url: "https://board.example.com/", apiKey: "k", whoami: async () => ME, log: silent, WebSocket: FakeSocket,
+      onWake: (...a) => wakes.push(a), setTimer: clock().setTimer, clearTimer: clock().clearTimer, random: () => 0.5 });
+    ev.start(); await tickOf(); made[0].emit("open"); wakes.length = 0;
+    const send = (e) => made[0].emit("message", Buffer.from(JSON.stringify(e)));
+    send({ type: "heartbeat.run.status", payload: { agentId: "agent-1", issueId: "c-9" } });
+    send({ type: "heartbeat.run.queued", payload: { agentId: "agent-1" } });
+    send({ type: "heartbeat.run.queued", payload: { agentId: "agent-1", issueId: 42 } });
+    assert.deepStrictEqual(wakes, [["heartbeat.run.status", "c-9"], ["heartbeat.run.queued", null], ["heartbeat.run.queued", null]]);
+    ev.stop();
+  });
+
+  await check("startBoard ticks reconcile while events are live, poll otherwise", async () => {
+    let state = null;
+    const events = { start() {}, stop() {}, state: () => state };
+    const c = clock();
+    const ticks = [];
+    const board = startBoard({ tick: async (r) => ticks.push(r), events, pollMs: 15000, reconcileMs: 60000, setTimer: c.setTimer, clearTimer: c.clearTimer });
+    c.fire(); await tickOf();
+    state = LIVE;
+    c.fire(); await tickOf();
+    state = RECONNECTING;
+    c.fire(); await tickOf();
+    assert.deepStrictEqual(ticks, ["poll", "reconcile", "poll"]);
+    board.stop();
+  });
+
+  /** A real poller over a fake board: every /runs read recorded. */
+  function boardPoller({ cards, gates = {}, now = () => 0, routine = [], runGates = {}, runFails = {} }) {
+    const reads = [];
+    let inboxReads = 0, routineReads = 0;
+    const fetch = async (url, init) => {
+      const path = url.replace(/^.*\/api/, "");
+      const body = (v) => ({ ok: true, text: async () => JSON.stringify(v) });
+      if (path === "/agents/me") return body(ME);
+      if (path === "/agents/me/inbox-lite") { const n = inboxReads++;
+        if (n >= 200) return new Promise(() => {}); /* a runaway read loop parks here, so its test fails instead of spinning */
+        if (gates[n]) await gates[n]; return body(cards()); }
+      if (path.includes("originKind=routine_execution")) return routineReads++, body(cards().filter((c) => routine.includes(c.id)).map((c) => ({ ...c, originKind: "routine_execution" })));
+      if (/\/runs$/.test(path)) {
+        reads.push(path);
+        const id = path.split("/")[2], g = runGates[id];
+        if (g) { delete runGates[id]; g.reached(); await g.wait; }
+        if (runFails[id]) { runFails[id]--; return { ok: false, status: 502, text: async () => "bad gateway" }; }
+        return body([]);
+      }
+      if ((init?.method ?? "GET") === "GET") return body([]);
+      throw new Error(`unexpected ${path}`);
+    };
+    let saved = null; const docs = new Map();
+    const stateStore = { read: () => saved, write: (v) => { saved = v; }, getDoc: (k) => docs.get(k) ?? null, putDoc: (k, v) => { docs.set(k, v); }, flush: async () => true };
+    const poller = createPaperclipPoller({ url: "https://board.example.com", apiKey: "k", stateStore, answer: async () => "", log: process.env.DBG ? { ...silent, warn: console.log, error: console.log } : silent, fetch, clock: now });
+    const runs = () => reads.map((p) => p.split("/")[2]);
+    return { poller, runs, boardReads: () => [inboxReads, routineReads] };
+  }
+  const todo = (...ids) => () => ids.map((id) => ({ id, identifier: id.toUpperCase(), status: "todo", assigneeAgentId: ME.id }));
+
+  await check("a wake naming a card handles that card alone; a poll handles the whole inbox", async () => {
+    const { poller, runs } = boardPoller({ cards: todo("c-1", "c-2", "c-3") });
+    await poller.tick("heartbeat.run.status", "c-2");
+    assert.deepStrictEqual(runs(), ["c-2"]);
+    await poller.tick("poll");
+    assert.deepStrictEqual(runs().slice(1).sort(), ["c-1", "c-2", "c-3"]);
+  });
+
+  await check("scoped wakes during a busy pass are owed once, with the union of their cards", async () => {
+    let release; const gate = new Promise((r) => { release = r; });
+    const { poller, runs } = boardPoller({ cards: todo("c-1", "c-2", "c-3", "c-4"), gates: { 0: gate } });
+    const first = poller.tick("poll");
+    await tickOf();
+    await poller.tick("heartbeat.run.status", "c-2");
+    await poller.tick("heartbeat.run.queued", "c-3");
+    await poller.tick("heartbeat.run.status", "c-2");
+    release(); await first;
+    assert.deepStrictEqual(runs(), ["c-1", "c-2", "c-3", "c-4", "c-2", "c-3"], "one full pass, then one pass over c-2 and c-3 only");
+  });
+
+  await check("an unscoped wake among the owed ones makes the owed pass cover the whole inbox", async () => {
+    let release; const gate = new Promise((r) => { release = r; });
+    const { poller, runs } = boardPoller({ cards: todo("c-1", "c-2", "c-3"), gates: { 0: gate } });
+    const first = poller.tick("poll");
+    await tickOf();
+    await poller.tick("heartbeat.run.status", "c-2");
+    await poller.tick("connected");
+    release(); await first;
+    assert.strictEqual(runs().length, 6, "two full passes");
+    await poller.tick("heartbeat.run.status", "c-1");
+    assert.deepStrictEqual(runs().slice(6), ["c-1"], "the scope is spent: a later scoped wake is not widened");
+  });
+
+  await check("a blocked card unchanged since it was handled is skipped by a reconcile, for 5 minutes; a poll or a change reads it", async () => {
+    let t = 1000, stamp = "2026-12-04T10:00:00Z";
+    const cards = () => [{ id: "b-1", identifier: "B1", status: "blocked", updatedAt: stamp, assigneeAgentId: ME.id },
+      { id: "c-1", identifier: "C1", status: "todo", assigneeAgentId: ME.id }];
+    const { poller, runs } = boardPoller({ cards, now: () => t });
+    const count = (id) => runs().filter((x) => x === id).length;
+    await poller.tick("poll");
+    assert.strictEqual(count("b-1"), 1);
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 1, "unchanged blocked card skipped");
+    assert.strictEqual(count("c-1"), 2, "a todo card is not skipped");
+    await poller.tick("poll");
+    assert.strictEqual(count("b-1"), 2, "a poll still reads it");
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 2);
+    stamp = "2026-12-04T10:01:00Z";
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 3, "a changed updatedAt is read");
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 3);
+    t += 299999;
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 3, "still inside the sweep window");
+    t += 1;
+    await poller.tick("reconcile");
+    assert.strictEqual(count("b-1"), 4, "300000 ms on the clock: read again");
+  });
+
+  const runGate = () => { let open, reached; const at = new Promise((r) => { reached = r; }); const wait = new Promise((r) => { open = r; }); return { wait, at, reached, open }; };
+
+  // Tech Lead R1 (PR #196): a named-card wake admits only its card in both lanes, idle or busy.
+  for (const type of ["heartbeat.run.queued", "heartbeat.run.status"]) {
+    await check(`R1 ${type}: a named-card wake reads only that card, routine lane included, idle or busy`, async () => {
+      let release; const gate = new Promise((r) => { release = r; });
+      const { poller, runs } = boardPoller({ cards: todo("o", "r-1", "r-2"), routine: ["r-1", "r-2"], gates: { 2: gate } });
+      await poller.tick(type, "o"); await poller.idle();
+      assert.deepStrictEqual(runs(), ["o"], "an ordinary target reads no routine card");
+      await poller.tick(type, "r-1"); await poller.idle();
+      assert.deepStrictEqual(runs().slice(1), ["r-1"], "a routine target reads only itself");
+      const first = poller.tick(type, "o");
+      await tickOf();
+      await poller.tick(type, "o");
+      release(); await first; await poller.idle();
+      assert.deepStrictEqual(runs().slice(2), ["o", "o"], "busy named wakes read no unrelated routine card");
+    });
+  }
+
+  // Tech Lead R2: a card named by an owed event is read even when a reconcile, owed first, widens the pass.
+  for (const type of ["heartbeat.run.queued", "heartbeat.run.status"]) {
+    await check(`R2 ${type}: an owed event's blocked card is read despite an earlier owed reconcile`, async () => {
+      const cards = () => [{ id: "o", identifier: "O", status: "todo", assigneeAgentId: ME.id },
+        { id: "b", identifier: "B", status: "blocked", updatedAt: "2026-12-04T10:00:00Z", assigneeAgentId: ME.id }];
+      const runGates = {};
+      const { poller, runs } = boardPoller({ cards, now: () => 1000, runGates });
+      const count = (id) => runs().filter((x) => x === id).length;
+      await poller.tick("poll");
+      assert.strictEqual(count("b"), 1, "primed");
+      const g = runGate(); runGates.o = g;
+      const first = poller.tick(type, "o");
+      await g.at;
+      await poller.tick("reconcile");
+      await poller.tick(type, "b");
+      g.open(); await first;
+      assert.strictEqual(count("b"), 2, "the named blocked card is read by the owed pass");
+      assert.strictEqual(count("o"), 3, "the reconcile still covers the whole inbox");
+    });
+  }
+
+  // Tech Lead R3: both lanes skip a quiet blocked card on reconcile, for under 300000 ms.
+  await check("R3: routine and ordinary blocked cards are both skipped by reconcile inside the window, read otherwise", async () => {
+    let t = 1000, stamp = "2026-12-04T10:00:00Z";
+    const cards = () => ["rb", "ob"].map((id) => ({ id, identifier: id.toUpperCase(), status: "blocked", updatedAt: stamp, assigneeAgentId: ME.id }));
+    const { poller, runs } = boardPoller({ cards, now: () => t, routine: ["rb"] });
+    const n = (id) => runs().filter((x) => x === id).length;
+    const go = async (...a) => { await poller.tick(...a); await poller.idle(); };
+    const both = (k, why) => { assert.strictEqual(n("rb"), k, `routine: ${why}`); assert.strictEqual(n("ob"), k, `ordinary: ${why}`); };
+    await go("poll"); both(1, "priming poll reads");
+    await go("reconcile"); await go("reconcile"); both(1, "unchanged, inside the window: skipped");
+    t += 299999; await go("reconcile"); both(1, "299999 ms: still skipped");
+    t += 1; await go("reconcile"); both(2, "300000 ms: read again");
+    await go("reconcile"); both(2, "re-observed: skipped");
+    stamp = "2026-12-04T10:01:00Z"; await go("reconcile"); both(3, "a changed updatedAt is read");
+    await go("poll"); both(4, "a fallback poll reads");
+    await go("heartbeat.run.status", "rb"); await go("heartbeat.run.status", "ob"); both(5, "an explicit event reads");
+  });
+
+  // Tech Lead round 2, R1: a named routine card whose handler is in flight is read again after it is let go.
+  for (const type of ["heartbeat.run.queued", "heartbeat.run.status"]) {
+    await check(`R2.1 ${type}: a named card in flight gets a fresh read after its handler releases, before the window expires`, async () => {
+      const t = 1000;
+      const cards = () => [{ id: "rb", identifier: "RB", status: "blocked", updatedAt: "2026-12-04T10:00:00Z", assigneeAgentId: ME.id }];
+      const runGates = {};
+      const { poller, runs } = boardPoller({ cards, now: () => t, routine: ["rb"], runGates });
+      const g = runGate(); runGates.rb = g;
+      await poller.tick("poll");
+      await g.at;                       // the pre-event read is held
+      await poller.tick(type, "rb");    // the event lands while it is in flight
+      g.open();
+      for (let i = 0; i < 50 && runs().length < 2; i++) { await poller.idle(); await tickOf(); }
+      assert.strictEqual(runs().length, 2, "a fresh post-event read, without waiting 300000 ms");
+      await poller.tick("reconcile"); await poller.idle();
+      assert.strictEqual(runs().length, 2, "and then it is quiet again");
+    });
+  }
+
+  // Tech Lead round 3, R1-R4: with every routine worker taken, a named card keeps its wake.
+  for (const type of ["heartbeat.run.queued", "heartbeat.run.status"]) {
+    await check(`R3 ${type}: both routine workers held, a named card gets a fresh read after release, before the window expires`, async () => {
+      let t = 1000;
+      const cards = () => ["r1", "r2"].map((id) => ({ id, identifier: id.toUpperCase(), status: "blocked", updatedAt: "2026-12-04T10:00:00Z", assigneeAgentId: ME.id }));
+      const runGates = {};
+      const { poller, runs } = boardPoller({ cards, now: () => t, routine: ["r1", "r2"], runGates });
+      const n = (id) => runs().filter((x) => x === id).length;
+      const g1 = runGate(), g2 = runGate(); runGates.r1 = g1; runGates.r2 = g2;
+      await poller.tick("poll");
+      await g1.at; await g2.at;          // both default workers hold pre-event reads
+      await poller.tick(type, "r1");     // a new run on r1; status and updatedAt unchanged
+      g1.open(); g2.open();
+      for (let i = 0; i < 50 && n("r1") < 2; i++) { await poller.idle(); await tickOf(); }
+      assert.strictEqual(n("r1"), 2, "a fresh post-event read of r1, without another wake or 300000 ms");
+      assert.strictEqual(n("r2"), 1, "the wake stays on its card");
+      await poller.tick("reconcile"); await poller.idle();
+      assert.deepStrictEqual([n("r1"), n("r2")], [2, 1], "both read after their last event: quiet");
+      t += 300000; await poller.tick("reconcile"); await poller.idle();
+      assert.deepStrictEqual([n("r1"), n("r2")], [3, 2], "the window is still bounded");
+    });
+  }
+
+  // Tech Lead round 4, R1/R2/R7/R8: waiting for a routine worker reads nothing.
+  for (const type of ["heartbeat.run.queued", "heartbeat.run.status"]) {
+    await check(`R4 ${type}: overlapping named wakes, serial pass busy and both workers held, settle; release reads both targets`, async () => {
+      const live = ["o", "r1", "r2"];
+      const cards = () => live.map((id) => ({ id, identifier: id.toUpperCase(), status: "todo", assigneeAgentId: ME.id }));
+      const runGates = {}, lane = runGate();
+      const { poller, runs, boardReads } = boardPoller({ cards, routine: ["r1", "r2", "r3", "r4"], runGates, gates: { 1: lane.wait } });
+      const n = (id) => runs().filter((x) => x === id).length;
+      const go = runGate(), g1 = runGate(), g2 = runGate(); Object.assign(runGates, { o: go, r1: g1, r2: g2 });
+      const first = poller.tick("poll");
+      await go.at; await g1.at; await g2.at;   // the serial pass and both default workers are held
+      live.push("r3", "r4");                    // new runs expose two more routine cards
+      const w3 = poller.tick(type, "r3");      // its lane read is held...
+      await tickOf();
+      await poller.tick(type, "r4");           // ...so this wake overlaps it
+      lane.open(); await w3;
+      for (let i = 0; i < 20; i++) await tickOf();
+      const settled = boardReads();
+      for (let i = 0; i < 200; i++) await tickOf();
+      assert.deepStrictEqual(boardReads(), settled, "no board reads while every worker is taken");
+      assert.ok(settled[0] <= 4, `bounded inbox reads before release (${settled[0]})`);
+      assert.deepStrictEqual([n("r3"), n("r4")], [0, 0], "the targets wait for a worker");
+      g1.open(); g2.open();
+      for (let i = 0; i < 50 && (n("r3") < 1 || n("r4") < 1); i++) { await poller.idle(); await tickOf(); }
+      assert.deepStrictEqual([n("r3"), n("r4")], [1, 1], "releasing capacity reads both targets");
+      go.open(); await first; await poller.idle();
+      const after = boardReads();
+      for (let i = 0; i < 200; i++) await tickOf();
+      assert.deepStrictEqual(boardReads(), after, "and then the board is quiet");
+    });
+  }
+
+  // Tech Lead round 2, S3: a failed read is not recorded as quiet.
+  await check("R2.2: a blocked card whose read failed is not skipped by the next reconcile, in either lane", async () => {
+    const cards = () => ["rb", "ob"].map((id) => ({ id, identifier: id.toUpperCase(), status: "blocked", updatedAt: "2026-12-04T10:00:00Z", assigneeAgentId: ME.id }));
+    const { poller, runs } = boardPoller({ cards, now: () => 1000, routine: ["rb"], runFails: { rb: 1, ob: 1 } });
+    const n = (id) => runs().filter((x) => x === id).length;
+    await poller.tick("poll"); await poller.idle();
+    assert.deepStrictEqual([n("rb"), n("ob")], [1, 1], "first reads fail");
+    await poller.tick("reconcile"); await poller.idle();
+    assert.deepStrictEqual([n("rb"), n("ob")], [2, 2], "a failed read leaves the card unrecorded: reconcile reads it");
+    await poller.tick("reconcile"); await poller.idle();
+    assert.deepStrictEqual([n("rb"), n("ob")], [2, 2], "after a good read it is quiet");
   });
 
   await check("an extra board's events must be a boolean; false is kept, unset inherits", () => {

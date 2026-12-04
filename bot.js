@@ -3999,7 +3999,7 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
     let pump = null;
     const events = eventsOn ? createLiveEvents({
       url: board.url, apiKey: board.apiKey, whoami: poller.whoami, log: pLog, WebSocket,
-      onWake: (reason) => { poller.tick(reason); },
+      onWake: (reason, issueId) => { poller.tick(reason, issueId); },
       onState: (s) => { setEventState(tag, s); pump?.reschedule(); },
     }) : null;
     if (!eventsOn) setEventState(tag, "off");

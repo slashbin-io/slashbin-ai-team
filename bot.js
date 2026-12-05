@@ -11,6 +11,7 @@ const summarizeCore = require("./lib/summarize-core");
 const { budgetContext, clampArgs, DEFAULT_CONTEXT_MAX_BYTES } = require("./lib/argv-budget");
 const { runEnvOnly, runEnvCredentials, resolvePermissionMode, VALID_MODES, attachmentReadRule, summarizerArgs, PRIVATE_MEMORY_ENV, withheldFromBoard, withheldFromParityBoard, discordCarriers, paperclipCarriers, parityMcpEnv, boardAccessKey, boardRunKind, privateMemoryDeny, boardArgs, boardSettings, boardCwdDenied, boardSecretFiles, boardHistoryDenied, resolveBoardPolicy, boardPolicyProblems, boardEngineeringRules, expand: expandPath } = require("./lib/permission-mode");
 const { isNothingToReport } = require("./lib/nothing-to-report");
+const { RUN_HEADERS_ENV, makeRunRoot, writeRunHeaders } = require("./lib/run-headers");
 const { isWakeJob, buildWakePrompt } = require("./lib/wake");
 const { signalRefusal, normalizeSignal } = require("./lib/bridge-signal");
 const { createPaperclipPoller, paperclipBoards, replyCollector } = require("./lib/paperclip");
@@ -234,11 +235,11 @@ function botSettings() {
   return !SESSION_SETTINGS ? null
     : JSON.parse(SESSION_SETTINGS.startsWith("{") ? SESSION_SETTINGS : readFileSync(resolve(CLAUDE_CWD, SESSION_SETTINGS), "utf8"));
 }
-function settingsArgs({ board = false, tmpDir = null } = {}) {
+function settingsArgs({ board = false, tmpDir = null, denied = [] } = {}) {
   if (!board) return SESSION_SETTINGS ? ["--settings", SESSION_SETTINGS] : [];
   // A board run sandboxes any shell it is allowed to the working directory, on
   // top of the bot's own settings.
-  return ["--settings", JSON.stringify(boardSettings(botSettings(), boardReadDeniedPaths(), CLAUDE_CWD, { ...BOARD_POLICY, tmpDir }))];
+  return ["--settings", JSON.stringify(boardSettings(botSettings(), [...boardReadDeniedPaths(), ...denied], CLAUDE_CWD, { ...BOARD_POLICY, tmpDir }))];
 }
 // The Paperclip connector keys: every board's, not only the first — an extra
 // board names its own.
@@ -2133,15 +2134,23 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         : `${head}${basePrompt}${channelContext}${fileTransferContext}`;
     }
 
-    // An engineering board run gets a temp folder of its own: the sandbox's
-    // network proxy listens there, and the shared /tmp stays hidden from it.
-    // Removed when the run ends.
-    const boardTmp = opts.noBufferContext && BOARD_ENGINEERING
-      ? mkdtempSync(join(require("os").tmpdir(), `${BOT_NAME}-board-`)) : null;
     // The run's kind: a Paperclip task is a board run unless the board policy
     // is parity, which builds it as the Discord session.
     const runKind = opts.noBufferContext ? BOARD_KIND : "session";
     const narrowBoard = runKind === "board";
+    // A Claude board run acts on its card as this seat, in this run, through the
+    // shared escalate action (slashbin-ai-team#106): its key and run id reach the
+    // process server through a headersHelper file (lib/run-headers.js), never the
+    // environment. Only on a narrow run: its sandbox denies that file to every
+    // shell command. A parity run's shell has no sandbox, so it gets no key.
+    const claudeRun = !CODEX && narrowBoard && opts.paperclipRun?.runId && process.env[opts.paperclipRun.keyEnv]
+      ? opts.paperclipRun : null;
+    // An engineering board run gets a temp folder of its own: the sandbox's
+    // network proxy listens there, and the shared /tmp stays hidden from it.
+    // It and the run's key folder share one root, removed when the run ends.
+    const runRoot = (opts.noBufferContext && BOARD_ENGINEERING) || claudeRun
+      ? makeRunRoot(require("os").tmpdir(), `${BOT_NAME}-board-`) : null;
+    const boardTmp = runRoot && opts.noBufferContext && BOARD_ENGINEERING ? runRoot.tmp : null;
     const args = CODEX ? [] : [
       "--output-format", "stream-json",
       // A run whose reply lands outside Discord gets least privilege, unless
@@ -2152,7 +2161,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       ...(CLAUDE_MAX_TURNS ? ["--max-turns", String(CLAUDE_MAX_TURNS)] : []),
       ...(RUNTIME.model ? ["--model", RUNTIME.model] : []),
       ...mcpArgs(),
-      ...settingsArgs({ board: narrowBoard, tmpDir: boardTmp }),
+      ...settingsArgs({ board: narrowBoard, tmpDir: boardTmp, denied: claudeRun ? [runRoot.keys] : [] }),
       "--append-system-prompt", systemPrompt,
     ];
 
@@ -2257,6 +2266,9 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         cleanEnv[RUN_AGENT_KEY_ENV] = process.env[run.keyEnv];
         cleanEnv[RUN_ID_ENV] = run.runId;
       }
+    } else if (claudeRun) {
+      // Set after every scrub above: a path, never the key (lib/run-headers.js).
+      cleanEnv[RUN_HEADERS_ENV] = writeRunHeaders(runRoot.keys, { agentKey: process.env[claudeRun.keyEnv], runId: claudeRun.runId });
     }
 
     delete cleanEnv.CLAUDECODE;
@@ -2280,7 +2292,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
     // (EM#626, lib/attempts.js): the same binary, arguments, environment and
     // folder, its output on disk. A restarted bot follows the same attempt.
     const child = opts.attempt
-      ? attempts.run(opts.attempt, { bin: RUNTIME.bin, args: safeArgs, cwd: CLAUDE_CWD, env: cleanEnv, timeoutMs: CLAUDE_TIMEOUT_MS, ownTmp: boardTmp })
+      ? attempts.run(opts.attempt, { bin: RUNTIME.bin, args: safeArgs, cwd: CLAUDE_CWD, env: cleanEnv, timeoutMs: CLAUDE_TIMEOUT_MS, ownTmp: runRoot?.root })
       : spawn(RUNTIME.bin, safeArgs, {
         cwd: CLAUDE_CWD,
         env: cleanEnv,
@@ -2335,7 +2347,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
 
     // A worker handed the temp folder removes it itself, when it ends; the bot
     // may close first (a stop, a restart), so it never removes one it handed over.
-    const dropTmp = () => { if (boardTmp && !child.tmpHanded) rmSync(boardTmp, { recursive: true, force: true }); };
+    const dropTmp = () => { if (runRoot && !child.tmpHanded) rmSync(runRoot.root, { recursive: true, force: true }); };
     child.on("close", async (code) => {
       activeProcesses.delete(channelId);
       dropTmp();

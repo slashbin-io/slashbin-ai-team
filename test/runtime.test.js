@@ -283,7 +283,7 @@ check("Claude's command line is the one it always was", () => {
       ...(CLAUDE_MAX_TURNS ? ["--max-turns", String(CLAUDE_MAX_TURNS)] : []),
       ...(RUNTIME.model ? ["--model", RUNTIME.model] : []),
       ...mcpArgs(),
-      ...settingsArgs({ board: narrowBoard, tmpDir: boardTmp }),
+      ...settingsArgs({ board: narrowBoard, tmpDir: boardTmp, denied: claudeRun ? [runRoot.keys] : [] }),
       "--append-system-prompt", systemPrompt,
     ];`), "the Claude argv changed");
   assert.match(bot, /\} else if \(resumeSessionId\) \{\n      args\.push\("--resume", resumeSessionId, "-p", "--", finalPrompt\);/);

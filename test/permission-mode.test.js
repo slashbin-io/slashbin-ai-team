@@ -352,8 +352,8 @@ check("a board run's shell is sandboxed to the working directory, on top of the 
   assert.ok(!("allowWrite" in loose.sandbox.filesystem), "a board shell may write where the bot allows");
   assert.deepStrictEqual(loose.sandbox.filesystem.denyWrite, ["/repo/.git"]);
   const src = readFileSync(join(__dirname, "..", "bot.js"), "utf8");
-  assert.match(src, /\.\.\.settingsArgs\(\{ board: narrowBoard, tmpDir: boardTmp \}\)/, "the board run no longer gets the sandbox");
-  assert.match(src, /boardSettings\(botSettings\(\), boardReadDeniedPaths\(\), CLAUDE_CWD, \{ \.\.\.BOARD_POLICY, tmpDir \}\)/);
+  assert.match(src, /\.\.\.settingsArgs\(\{ board: narrowBoard, tmpDir: boardTmp(, denied: [^}]*)? \}\)/, "the board run no longer gets the sandbox");
+  assert.match(src, /boardSettings\(botSettings\(\), \[\.\.\.boardReadDeniedPaths\(\), \.\.\.denied\], CLAUDE_CWD, \{ \.\.\.BOARD_POLICY, tmpDir \}\)/);
   // Second pass on 3c32d35: a relative BOT_SETTINGS read from the harness folder
   // failed every board run while Discord sessions, run in CLAUDE_CWD, found it.
   assert.match(src, /readFileSync\(resolve\(CLAUDE_CWD, SESSION_SETTINGS\), "utf8"\)/, "a relative settings file is read from the wrong folder");
@@ -420,9 +420,10 @@ check("engineering: a policy that would open what a board run must not reach is 
 
 check("bot.js: an engineering run gets a private temp folder, removed when the run ends", () => {
   const src = readFileSync(join(__dirname, "..", "bot.js"), "utf8");
-  assert.match(src, /mkdtempSync\(join\(require\("os"\)\.tmpdir\(\), `\$\{BOT_NAME\}-board-`\)\)|mkdtempSync\(join\(os\.tmpdir\(\), `\$\{BOT_NAME\}-board-`\)\)/);
+  assert.match(src, /makeRunRoot\(require\("os"\)\.tmpdir\(\), `\$\{BOT_NAME\}-board-`\)/);
+  assert.match(src, /const boardTmp = runRoot && opts\.noBufferContext && BOARD_ENGINEERING \? runRoot\.tmp : null;/);
   assert.match(src, /if \(boardTmp\) cleanEnv\.TMPDIR = boardTmp;/);
-  assert.ok((src.match(/rmSync\(boardTmp, \{ recursive: true, force: true \}\)/g) || []).length >= 1, "the private temp folder is never removed");
+  assert.ok((src.match(/rmSync\(runRoot\.root, \{ recursive: true, force: true \}\)/g) || []).length >= 1, "the private temp folder is never removed");
 });
 
 check("credential files in reach of a board run are denied in every mode; a template is not", () => {
@@ -455,7 +456,7 @@ check("credential files in reach of a board run are denied in every mode; a temp
   assert.match(src, /boardPolicyProblems\(BOARD_POLICY, boardDeniedPaths\(\), CLAUDE_CWD/);
   // Every board call site denies them: the read rules, the sandbox, and the Codex profile.
   assert.match(src, /privateMemoryDeny\(boardReadDeniedPaths\(\)/);
-  assert.match(src, /boardSettings\(botSettings\(\), boardReadDeniedPaths\(\), CLAUDE_CWD/);
+  assert.match(src, /boardSettings\(botSettings\(\), \[\.\.\.boardReadDeniedPaths\(\), \.\.\.denied\], CLAUDE_CWD/);
   assert.match(src, /denied: boardReadDeniedPaths\(\), policy: BOARD_POLICY/);
   assert.match(src, /return \[\.\.\.boardDeniedPaths\(\), \.\.\.boardHistoryDenied\(privateMemoryPaths\(\)\), \.\.\.boardSecretFiles\(roots, BOARD_POLICY\.secretFiles\)\];/, "the run-time deny list dropped the Discord memory or its copies");
 });

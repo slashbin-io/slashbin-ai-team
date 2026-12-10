@@ -503,7 +503,7 @@ async function post(registry, n, id) {
   });
 
   await check("the owner key is a connector key: withheld from every run, and handed only to the first board's poller", () => {
-    assert.match(bot, /connectorKeys: \[\.\.\.boardKeyEnvs\(process\.env\), \.\.\.escalateBearer\(\), \.\.\.ownerKeyEnv\(\)\],/);
+    assert.match(bot, /connectorKeys: \[\.\.\.boardKeyEnvs\(process\.env\), \.\.\.escalateBearer\(\), \.\.\.wakeSkipBearer\(\), \.\.\.ownerKeyEnv\(\)\],/);
     assert.match(bot, /ownerKey: board\.id \? null : /);
   });
 

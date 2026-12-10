@@ -29,7 +29,8 @@ const { parseRoutineRunner, createRoutineRunner } = require("./lib/routine-runne
 const { parseAlertConfig, isAlert, createAlertQueue } = require("./lib/alert-runner");
 const { createPaperclipPoller, paperclipBoards, boardKeyEnvs, replyCollector, parseIntake, parseRewake, parseResolveOwn, resolveOwnRouteProblem } = require("./lib/paperclip");
 const { parseContract, toolLine } = require("./lib/handoff-contract");
-const { escalateClientFor, escalateBoard } = require("./lib/process-escalate");
+const { escalateClientFor, escalateBoard, processEscalateClient } = require("./lib/process-escalate");
+const { createWakeSkip } = require("./lib/wake-skip");
 const { createAttempts } = require("./lib/attempts");
 const { createLiveEvents, eventsSetting, startBoard } = require("./lib/paperclip-events");
 const { botSurfaces, discordOffReason, PAPERCLIP_PREREQUISITE } = require("./lib/surfaces");
@@ -281,6 +282,14 @@ function escalateBearer() {
   const name = process.env.PAPERCLIP_ESCALATE_BEARER_ENV;
   return name ? [name] : [];
 }
+// A wake on a mirrored card another system dispatches itself starts no run
+// (lib/wake-skip.js): the lookup's MCP URL, the variable holding its bearer,
+// and the lane that dispatcher owns. All three or none; the bearer is the
+// bridge's alone.
+function wakeSkipBearer() {
+  const name = process.env.PAPERCLIP_WAKE_SKIP_BEARER_ENV;
+  return name ? [name] : [];
+}
 // The owner key (first board only): the name of the variable holding a board
 // key that authenticates as the person asks go to. With it, that person's
 // verified Discord yes/no resolves an ask's confirmation on the card as them
@@ -305,7 +314,7 @@ function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null,
     // Every configured board's key, not only the first, listener on or not;
     // and the bridge's own bearer for the escalate action: only the bridge
     // calls it, never a run (SLA-1493).
-    connectorKeys: [...boardKeyEnvs(process.env), ...escalateBearer(), ...ownerKeyEnv()],
+    connectorKeys: [...boardKeyEnvs(process.env), ...escalateBearer(), ...wakeSkipBearer(), ...ownerKeyEnv()],
     mcpEnv: CODEX_MCP?.env ?? null,
     // Each server's `${VAR}`s expanded into its command line (rule 11).
     mcpRefs: CODEX_MCP?.refs ?? null,
@@ -3892,6 +3901,7 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
         },
       }) : null,
       externalWriter,
+      wakeSkip: createWakeSkip({ env: process.env, client: processEscalateClient, log: pLog }),
       // A blocked card held by this bot with an escalation label is worked and
       // left blocked; one it resolves goes back down (escalationReturnTo, else
       // whoever handed it up), one it cannot goes to escalateTo, and a person

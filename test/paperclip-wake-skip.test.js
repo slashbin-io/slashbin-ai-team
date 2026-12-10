@@ -18,18 +18,19 @@ const logs = [];
 const log = { info(o, m) { logs.push({ level: "info", o, m }); }, warn(o, m) { logs.push({ level: "warn", o, m }); }, error() {}, child() { return log; } };
 const ok = (v) => ({ ok: true, text: async () => JSON.stringify(v) });
 
-function board(description) {
+function board(description, { depth = 1, wake = { wakeReason: "issue_commented" } } = {}) {
   const card = { id: "c-1", identifier: "SLA-7", title: "Release gate", status: "in_progress", assigneeAgentId: "agent-em",
-    assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByAgentId: "agent-po", description };
+    assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByAgentId: "agent-po", description, requestDepth: depth };
   const writes = [];
   const fetch = async (url, init = {}) => {
     const path = url.replace(/^.*\/api/, "");
+    if (path === "/heartbeat-runs/r1") return ok({ id: "r1", contextSnapshot: wake });
     if (path === "/agents/me") return ok({ id: "agent-em", name: "Engineering Manager", companyId: "co-1" });
     if (path === "/companies/co-1/agents") return ok([{ id: "agent-em", name: "Engineering Manager" }]);
     if (path === "/agents/me/inbox-lite") return ok([{ id: card.id, status: card.status, unresolvedBlockerIssueIds: [] }]);
     const m = path.match(/^\/issues\/([^/]+)(\/[a-z]+)?$/);
     if (!m) return { ok: false, status: 404, text: async () => "" };
-    if (init.method && init.method !== "GET") { writes.push({ path, method: init.method }); return ok({}); }
+    if (init.method && init.method !== "GET") { writes.push({ path, method: init.method, body: init.body ? JSON.parse(init.body) : null, run: init.headers?.["x-paperclip-run-id"] }); return ok({}); }
     if (!m[2]) return ok({ ...card, blockedBy: [] });
     if (m[2] === "/activity") return ok([]);
     if (m[2] === "/comments") return ok([{ id: "c0", authorUserId: "user-1", createdAt: "2026-01-01T00:00:01Z", body: "Please release it." }]);
@@ -44,9 +45,9 @@ const registry = ({ lanes = {}, down = false } = {}) => {
   const calls = [];
   return { calls, client: () => ({ call: async (tool, args) => { calls.push({ tool, args }); if (down) throw new Error("registry unreachable"); return { repo: args.repo, lane: lanes[args.repo] ?? "other" }; } }) };
 };
-async function run(description, reg) {
+async function run(description, reg, opts) {
   logs.length = 0;
-  const b = board(description);
+  const b = board(description, opts);
   let answered = 0;
   const poller = createPaperclipPoller({ url: "https://board.example.com", apiKey: "k", stateFile: join(mkdtempSync(join(tmpdir(), "ws-")), "s.json"),
     log, fetch: b.fetch, answer: async () => { answered++; return "Done."; }, wakeSkip: createWakeSkip({ env: ENV, client: reg.client, log }) });
@@ -59,13 +60,21 @@ async function run(description, reg) {
     const reg = registry({ lanes: { "acme/api": "dispatched" } });
     const r = await run("source: acme/api#12\n\nBody", reg);
     assert.strictEqual(r.answered, 0);
-    assert.deepStrictEqual(r.writes, []);
+    // The run is closed the quiet way (no comment, the card's own value written
+    // back under the run) so the waiter ends and the execution slot is freed.
+    assert.deepStrictEqual(r.writes.map((w) => [w.method, w.path, w.run, w.body]), [["PATCH", "/issues/c-1", "r1", { requestDepth: 1 }]]);
     const skips = logs.filter((l) => /wake skipped/.test(l.m));
     assert.strictEqual(skips.length, 1);
     assert.strictEqual(skips[0].o.paperclipTask, "SLA-7");
     assert.strictEqual(skips[0].o.source, "acme/api");
     assert.match(skips[0].o.reason, /dispatched/);
     assert.deepStrictEqual(reg.calls, [{ tool: "lane_for_repo", args: { repo: "acme/api" } }]);
+  });
+
+  await check("a skipped wake that needs a comment still ends its run, with one short note", async () => {
+    const r = await run("source: acme/api#12", registry({ lanes: { "acme/api": "dispatched" } }), { wake: { wakeReason: "issue_assigned" } });
+    assert.strictEqual(r.answered, 0);
+    assert.deepStrictEqual(r.writes.map((w) => [w.method, w.path, w.run]), [["POST", "/issues/c-1/comments", "r1"]]);
   });
 
   await check("a card with no source line runs, and the registry is never asked", async () => {

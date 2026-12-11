@@ -77,6 +77,26 @@ async function run(description, reg, opts) {
     assert.deepStrictEqual(r.writes.map((w) => [w.method, w.path, w.run]), [["POST", "/issues/c-1/comments", "r1"]]);
   });
 
+  // SLA-7059: the dispatcher hands a `blocked` hold to this seat and never
+  // clears one itself, so skipping that wake dropped the step.
+  await check("a lane card whose Next line hands this seat a hold to clear runs, and the registry is never asked", async () => {
+    const reg = registry({ lanes: { "acme/api": "dispatched" } });
+    const r = await run("stage blocked\nNext: Engineering Manager — clear the hold on acme/api#12\n\nsource: acme/api#12", reg);
+    assert.strictEqual(r.answered, 1);
+    assert.strictEqual(reg.calls.length, 0);
+    assert.strictEqual(logs.filter((l) => /wake skipped/.test(l.m)).length, 0);
+  });
+
+  await check("a lane card whose Next line is a step the dispatcher runs (release gate) still skips", async () => {
+    const r = await run("Next: Engineering Manager — run the release gate and apply `ready for prod release`\n\nsource: acme/api#12", registry({ lanes: { "acme/api": "dispatched" } }));
+    assert.strictEqual(r.answered, 0);
+  });
+
+  await check("a hold handed to another seat still skips here", async () => {
+    const r = await run("Next: Foreman — clear the hold on acme/api#12\n\nsource: acme/api#12", registry({ lanes: { "acme/api": "dispatched" } }));
+    assert.strictEqual(r.answered, 0);
+  });
+
   await check("a card with no source line runs, and the registry is never asked", async () => {
     const reg = registry();
     const r = await run("Just a board task", reg);

@@ -97,6 +97,21 @@ async function run(description, reg, opts) {
     assert.strictEqual(r.answered, 0);
   });
 
+  // Every handoff-label form the mirror writes: plain, bold with the colon inside, bold with it outside.
+  for (const label of ["Next:", "**Next:**", "**Next**:"]) {
+    const cases = [
+      ["Engineering Manager — clear the hold on acme/api#12", 1],
+      ["Engineering Manager — run the release gate and apply `ready for prod release`", 0],
+      ["Foreman — clear the hold on acme/api#12", 0],
+    ];
+    for (const [step, answered] of cases) {
+      await check(`${label} ${step.split(" — ")[0]} / ${step.split(" — ")[1].slice(0, 20)}: ${answered ? "runs" : "skips"}`, async () => {
+        const r = await run(`${label} ${step}\n\nsource: acme/api#12`, registry({ lanes: { "acme/api": "dispatched" } }));
+        assert.strictEqual(r.answered, answered);
+      });
+    }
+  }
+
   await check("a card with no source line runs, and the registry is never asked", async () => {
     const reg = registry();
     const r = await run("Just a board task", reg);

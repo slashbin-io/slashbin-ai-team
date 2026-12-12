@@ -130,6 +130,16 @@ const RETURNED = `Only the Product Owner can change its own routine.\n1. Fix the
     assert.strictEqual(b.card.status, "blocked");
   });
 
+  // A wait on an event already moving is the bot's own wait: handing it to the
+  // creator, who has nothing to do, only bounces the card straight back.
+  await check("a `blocked until` answer on a task another agent created stays with the bot, blocked", async () => {
+    const b = board();
+    await seat(b, async () => `Filed; the builder picks it up next.\n${OUTCOME_MARK} blocked until the builder picks up the child issue`).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-em", JSON.stringify(b.writes));
+    assert.strictEqual(b.card.status, "blocked");
+    assert.ok(b.writes.every((w) => !("assigneeAgentId" in w.body)), JSON.stringify(b.writes));
+  });
+
   // A run that fails is a runtime failure, not an answer: the card keeps its owner.
   const boom = async () => { const e = new Error("secret path /srv/keys/x token=abc123"); e.code = "ECONNRESET"; throw e; };
   const posted = (b) => b.comments.filter((c) => c.authorAgentId === "agent-em");

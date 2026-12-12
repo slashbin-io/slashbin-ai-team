@@ -156,6 +156,34 @@ const me = { id: "agent-em", name: "Engineering Manager" };
     assert.match(visible(b).at(-1).body, /goes back to Product Owner, who created it/);
   });
 
+  // SLA-7281: a `blocked until` answer handed to its creator on the next
+  // unchanged wake bounced between the two seats every few minutes.
+  await check("a `blocked until` answer on a card another agent created stays with the bot across unchanged wakes and restored state", async () => {
+    const b = board(), seat = seatOn(b);
+    const answer = async () => `Filed; the builder picks it up next.\n${OUTCOME_MARK} blocked until the builder picks up the child issue`;
+    await seat(answer).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-em", JSON.stringify(b.writes));
+    assert.strictEqual(b.card.status, "blocked");
+    // Each tick runs a poller recreated from the saved state.
+    for (const r of ["r2", "r3"]) {
+      b.wake(r); await seat(answer).tick();
+      assert.strictEqual(b.card.assigneeAgentId, "agent-em", `${r}: ${JSON.stringify(b.writes)}`);
+      assert.strictEqual(b.card.status, "blocked", r);
+    }
+    assert.ok(b.writes.every((w) => !("assigneeAgentId" in w.body)), JSON.stringify(b.writes));
+    assert.ok(visible(b).every((c) => !/goes back to Product Owner/.test(c.body)), "a note said the card went back");
+  });
+
+  await check("control: a plain block the bot still holds is handed to its creator on the next unchanged wake", async () => {
+    const b = board(), seat = seatOn(b);
+    b.card.createdByAgentId = null; b.card.createdByUserId = "user-avery";
+    await seat(async () => STUCK).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-em");
+    b.card.createdByAgentId = "agent-po"; b.card.createdByUserId = null;
+    b.wake("r2"); await seat(async () => STUCK).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-po", JSON.stringify(b.writes));
+  });
+
   await check("`blocked on <an agent seat>` hands the card to that agent in the first write", async () => {
     const b = board(), seat = seatOn(b);
     await seat(async () => `Needs your call.\n${OUTCOME_MARK} blocked on Product Owner`).tick();

@@ -23,4 +23,5 @@ test("summarize() launches its child without the company-record credentials", as
   assert.ok(seen.includes("KEEP_ME=1"), "the child ran with the given env");
   assert.ok(!seen.includes(`${KEY_VAR}=`), "signing key reached the child");
   assert.ok(!seen.includes(`${READ_VAR}=`), "read token reached the child");
+  assert.ok(seen.includes("EM_HEADLESS_SESSION=1"), "child is not marked script-run");
 });

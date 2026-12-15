@@ -30,7 +30,7 @@ function check(name, fn) {
 console.log("\nScheduled jobs run outside the channel conversation");
 
 check("the scheduler asks for an ephemeral run", () => {
-  const call = /await runClaude\(job\.prompt[^;]*\);/.exec(bot);
+  const call = /await runClaude\((?:withActionableOnly\()?job\.prompt[^;]*\);/.exec(bot);
   assert.ok(call, "the scheduler's runClaude call moved or changed shape");
   assert.match(call[0], /ephemeral:\s*true/,
     "a scheduled job must opt out of the channel session, or it pins that session open forever");
@@ -100,7 +100,7 @@ check("a recurring job can never carry it", () => {
   // "wake jobs" and not as a flag any job could set.
   const fn = bot.slice(bot.indexOf("async function runWakeJob("));
   assert.ok(fn.length > 0, "runWakeJob is gone — the wake path moved or was removed");
-  const cron = /await runClaude\(job\.prompt[^;]*\);/.exec(bot);
+  const cron = /await runClaude\((?:withActionableOnly\()?job\.prompt[^;]*\);/.exec(bot);
   assert.match(cron[0], /ephemeral:\s*true/, "the cron path must remain unconditionally ephemeral");
 });
 

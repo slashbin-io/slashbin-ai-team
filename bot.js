@@ -20,6 +20,7 @@ const { buildRunEnv, resolvePermissionMode, VALID_MODES, attachmentReadRule, sum
 const { resolveConfine, confineCommand, confineProblems, readWithin, within: pathWithin, real: realPath } = require("./lib/confine");
 const privateChannels = require("./lib/private-channels");
 const { isNothingToReport } = require("./lib/nothing-to-report");
+const { withActionableOnly } = require("./lib/actionable-only");
 const { isNonReply, isSyntheticMessage, nonReplyCorrection } = require("./lib/non-reply");
 const { isWakeJob, buildWakePrompt } = require("./lib/wake");
 const { signalRefusal, normalizeSignal, tokenMatches: bridgeTokenMatches } = require("./lib/bridge-signal");
@@ -2929,7 +2930,10 @@ function handleStreamEvent(event, reqLog, sendMessage, state) {
       if (event.message?.content) {
         for (const block of event.message.content) {
           if (block.type === "text") {
-            state.setTurnText(state.getTurnText() + block.text);
+            // A Codex agent_message is a whole message: under final-text-only the
+            // latest one replaces earlier commentary, even with no tool call between.
+            if ((REPLY_FINAL_TEXT_ONLY || state.finalTextOnly) && event.message.whole_item) state.setTurnText(block.text.replace(/^\n+/, ""));
+            else state.setTurnText(state.getTurnText() + block.text);
           } else if (block.type === "tool_use") {
             // Don't flush text on tool calls — wait until Claude is fully done.
             // Flushing here causes "multiple responses" where users see a preamble
@@ -3710,7 +3714,9 @@ async function runScheduledJobs() {
       const startTime = new Date();
       try {
         const channelName = channel.name || job.channel;
-        await runClaude(job.prompt, job.channel, jobLog, sendToChannel, {}, channelName, null, { ephemeral: true });
+        // A scheduled post is final text only (interim lines are working notes) and
+        // actionable only: see lib/actionable-only.js.
+        await runClaude(withActionableOnly(job.prompt), job.channel, jobLog, sendToChannel, {}, channelName, null, { ephemeral: true, finalTextOnly: true });
         const durationMs = Date.now() - startTime.getTime();
         sLog.info({ id: job.id, durationMs }, "Scheduled job completed successfully");
         recordJobExecution(job, startTime, durationMs, true);

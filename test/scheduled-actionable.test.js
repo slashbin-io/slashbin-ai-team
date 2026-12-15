@@ -1,6 +1,6 @@
 /**
  * Scheduled runs post final text only, and carry the actionable-only rule
- * (Ray, 2026-12-15: "i only want actionable posts into discord").
+ * (owner, 2026-12-15: "i only want actionable posts into discord").
  * Runs the real Codex translator into the real handleStreamEvent from bot.js
  * source (bot.js cannot be require()d: it logs a live bot into Discord).
  */
@@ -48,4 +48,14 @@ assert.match(p, /names? a named person|asks a named person to do something/);
 const token = /reply with exactly: (.+)$/.exec(ACTIONABLE_ONLY_INSTRUCTION)[1];
 assert.ok(isNothingToReport(token), "the instructed reply must be suppressed by isNothingToReport");
 
-console.log("scheduled-actionable: 4 checks passed");
+// 5. Tech Lead R1: commentary after the last tool, then the no-op token, sends nothing.
+const noop = runCodex([cmd, msg("Check complete."), msg("nothing to report")], true);
+assert.strictEqual(noop, "nothing to report");
+assert.ok(isNothingToReport(noop), "a no-op run must be suppressed whole");
+// ...and an actionable result after commentary posts only its final text.
+assert.strictEqual(runCodex([cmd, msg("Check complete."), msg("Susan: review rank one.")], true), "Susan: review rank one.");
+
+// 6. Interactive runs (no flag) still keep every message, joined as before.
+assert.strictEqual(runCodex([msg("One."), msg("Two.")], false), "One.\n\nTwo.");
+
+console.log("scheduled-actionable: 6 checks passed");

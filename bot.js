@@ -2930,7 +2930,10 @@ function handleStreamEvent(event, reqLog, sendMessage, state) {
       if (event.message?.content) {
         for (const block of event.message.content) {
           if (block.type === "text") {
-            state.setTurnText(state.getTurnText() + block.text);
+            // A Codex agent_message is a whole message: under final-text-only the
+            // latest one replaces earlier commentary, even with no tool call between.
+            if ((REPLY_FINAL_TEXT_ONLY || state.finalTextOnly) && event.message.whole_item) state.setTurnText(block.text.replace(/^\n+/, ""));
+            else state.setTurnText(state.getTurnText() + block.text);
           } else if (block.type === "tool_use") {
             // Don't flush text on tool calls — wait until Claude is fully done.
             // Flushing here causes "multiple responses" where users see a preamble

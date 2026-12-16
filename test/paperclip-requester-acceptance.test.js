@@ -73,10 +73,17 @@ function board({ createdBy = { createdByAgentId: "agent-po" }, status = "in_prog
     if (m[2] === "/runs") return ok(runs);
     return { ok: false, status: 404, text: async () => "" };
   };
-  return { card, writes, comments, reads, fetch };
+  /** A wake the seat caused itself: a new run on the same, unchanged ask; the board's checkout shows a blocked card in progress. */
+  const wake = (id) => {
+    runs[0] = { id, agentId: "agent-em", status: "running" };
+    if (card.status === "blocked" && card.assigneeAgentId === "agent-em") card.status = "in_progress";
+  };
+  return { card, writes, comments, reads, fetch, wake };
 }
+/** The poller's state in memory, kept across pollers when one store is passed to each. */
+const memStore = () => { let saved = null; const docs = new Map(); return { read: () => saved, write: (v) => { saved = v; }, getDoc: (k) => docs.get(k) ?? null, putDoc: (k, v) => { docs.set(k, v); }, flush: async () => true }; };
 const seat = (b, answer, extra = {}) => createPaperclipPoller({ url: "https://board.example.com", apiKey: "k",
-  stateFile: join(mkdtempSync(join(tmpdir(), "pc-")), "s.json"), log: silent, fetch: b.fetch, answer, externalWriter: /^source: \S+#\d+$/, policy: POLICY, ...extra });
+  stateStore: memStore(), log: silent, fetch: b.fetch, answer, externalWriter: /^source: \S+#\d+$/, policy: POLICY, ...extra });
 
 (async () => {
   await check("the requester is the task's creator from its record, never the seat itself", async () => {
@@ -193,7 +200,7 @@ const seat = (b, answer, extra = {}) => createPaperclipPoller({ url: "https://bo
   // the board (listed without a match, or the listing refused) stays open and
   // blocked with the seat, explained; never done unaccepted, never the person's.
   for (const seats of ["no match", "refused"]) {
-    for (const [said, answer] of [["completed", "Here is the result."], ["return", `Here is the result.\n${OUTCOME_MARK} return`]]) {
+    for (const [said, answer] of [["completed", "Here is the result."], ["return", `Here is the result.\n${OUTCOME_MARK} return`], ["blocked", `Here is where it stands.\n${OUTCOME_MARK} blocked`]]) {
       await check(`no coordinator seat (${seats}): a ${said} answer on a person's card stays blocked with the seat, explained`, async () => {
         const b = board({ createdBy: { createdByAgentId: null, createdByUserId: "user-avery" }, seats: seats === "refused" ? "refused" : "ok" });
         await seat(b, async () => answer, { coordinator: seats === "refused" ? "Engineering Manager Two" : "No Such Seat" }).tick();
@@ -203,7 +210,22 @@ const seat = (b, answer, extra = {}) => createPaperclipPoller({ url: "https://bo
         assert.ok(!("assigneeUserId" in w.body) || w.body.assigneeUserId === null, "never assigned to the person");
         assert.strictEqual(b.card.assigneeAgentId, "agent-em");
         assert.strictEqual(b.card.assigneeUserId, null);
-        assert.match(w.body.comment, /coordinator seat .*\((No Such Seat|Engineering Manager Two)\) is not on the board/);
+        if (said !== "blocked") assert.match(w.body.comment, /coordinator seat .*\((No Such Seat|Engineering Manager Two)\) is not on the board/);
+      });
+      await check(`no coordinator seat (${seats}): a ${said} answer stays blocked with the seat across checkout and two unchanged wakes on reloaded pollers`, async () => {
+        const b = board({ createdBy: { createdByAgentId: null, createdByUserId: "user-avery" }, seats: seats === "refused" ? "refused" : "ok" });
+        const extra = { coordinator: seats === "refused" ? "Engineering Manager Two" : "No Such Seat", stateStore: memStore() };
+        await seat(b, async () => answer, extra).tick();
+        const seen = [b.card.status];
+        for (const r of ["r2", "r3"]) {
+          b.wake(r);
+          await seat(b, async () => { throw new Error("an unchanged wake must not run the ask again"); }, extra).tick();
+          seen.push(b.card.status);
+          assert.strictEqual(b.card.assigneeAgentId, "agent-em", `${r}: the seat keeps it`);
+          assert.strictEqual(b.card.assigneeUserId, null, `${r}: never the person's`);
+          assert.ok(!b.writes.some((w) => w.runId === r && (w.body.executionPolicy || w.body.assigneeUserId)), `${r}: no review path or hand-off`);
+        }
+        assert.deepStrictEqual(seen, ["blocked", "blocked", "blocked"]);
       });
     }
   }

@@ -23,7 +23,7 @@ const POLICY = { caseId: "182016d6-9cb6-4b2f-9960-5cac2d82e5f5", key: "task-comp
  * place it; an in_review write with a review path hands it to the reviewer, a
  * reviewer's non-done write returns it to `returnTo` (Paperclip's changes-requested).
  */
-function board({ createdBy = { createdByAgentId: "agent-po" }, status = "in_progress", returnTo = null, policy = "ok" } = {}) {
+function board({ createdBy = { createdByAgentId: "agent-po" }, status = "in_progress", returnTo = null, policy = "ok", seats = "ok" } = {}) {
   const card = { id: "c-1", identifier: "SLA-1", title: "Publish the roadmap", description: "Make it publish reliably.",
     status, assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", ...createdBy };
   const activity = [], comments = [], writes = [], reads = [];
@@ -36,7 +36,7 @@ function board({ createdBy = { createdByAgentId: "agent-po" }, status = "in_prog
   const fetch = async (url, init = {}) => {
     const path = url.replace(/^.*\/api/, "");
     if (path === "/agents/me") return ok({ id: "agent-em", name: "Engineering Manager", companyId: "co-1" });
-    if (path === "/companies/co-1/agents") return ok(SEATS);
+    if (path === "/companies/co-1/agents") return seats === "ok" ? ok(SEATS) : { ok: false, status: 403, text: async () => JSON.stringify({ error: "forbidden" }) };
     if (path === "/agents/me/inbox-lite") return ok(card.assigneeAgentId === "agent-em" && card.status !== "in_review" ? [{ id: card.id, status: card.status, unresolvedBlockerIssueIds: [] }] : []);
     if (path.startsWith("/companies/co-1/issues?")) return ok(card.assigneeAgentId === "agent-em" && card.status === "in_review" ? [{ ...card }] : []);
     if (path === `/cases/${POLICY.caseId}/documents/${POLICY.key}`) {
@@ -73,10 +73,17 @@ function board({ createdBy = { createdByAgentId: "agent-po" }, status = "in_prog
     if (m[2] === "/runs") return ok(runs);
     return { ok: false, status: 404, text: async () => "" };
   };
-  return { card, writes, comments, reads, fetch };
+  /** A wake the seat caused itself: a new run on the same, unchanged ask; the board's checkout shows a blocked card in progress. */
+  const wake = (id) => {
+    runs[0] = { id, agentId: "agent-em", status: "running" };
+    if (card.status === "blocked" && card.assigneeAgentId === "agent-em") card.status = "in_progress";
+  };
+  return { card, writes, comments, reads, fetch, wake };
 }
+/** The poller's state in memory, kept across pollers when one store is passed to each. */
+const memStore = () => { let saved = null; const docs = new Map(); return { read: () => saved, write: (v) => { saved = v; }, getDoc: (k) => docs.get(k) ?? null, putDoc: (k, v) => { docs.set(k, v); }, flush: async () => true }; };
 const seat = (b, answer, extra = {}) => createPaperclipPoller({ url: "https://board.example.com", apiKey: "k",
-  stateFile: join(mkdtempSync(join(tmpdir(), "pc-")), "s.json"), log: silent, fetch: b.fetch, answer, externalWriter: /^source: \S+#\d+$/, policy: POLICY, ...extra });
+  stateStore: memStore(), log: silent, fetch: b.fetch, answer, externalWriter: /^source: \S+#\d+$/, policy: POLICY, ...extra });
 
 (async () => {
   await check("the requester is the task's creator from its record, never the seat itself", async () => {
@@ -188,6 +195,40 @@ const seat = (b, answer, extra = {}) => createPaperclipPoller({ url: "https://bo
     await seat(b, async (p) => { prompt = p; return "ok"; }, { policy: POLICY }).tick();
     assert.match(prompt, /POLICY UNAVAILABLE: the company policy task-completion could not be read \(HTTP 403\)/);
   });
+
+  // TL S2 on #208: a person's card whose configured coordinator seat is not on
+  // the board (listed without a match, or the listing refused) stays open and
+  // blocked with the seat, explained; never done unaccepted, never the person's.
+  for (const seats of ["no match", "refused"]) {
+    for (const [said, answer] of [["completed", "Here is the result."], ["return", `Here is the result.\n${OUTCOME_MARK} return`], ["blocked", `Here is where it stands.\n${OUTCOME_MARK} blocked`]]) {
+      await check(`no coordinator seat (${seats}): a ${said} answer on a person's card stays blocked with the seat, explained`, async () => {
+        const b = board({ createdBy: { createdByAgentId: null, createdByUserId: "user-avery" }, seats: seats === "refused" ? "refused" : "ok" });
+        await seat(b, async () => answer, { coordinator: seats === "refused" ? "Engineering Manager Two" : "No Such Seat" }).tick();
+        const [w] = b.writes;
+        assert.strictEqual(w.body.status, "blocked");
+        assert.strictEqual(w.body.executionPolicy, undefined);
+        assert.ok(!("assigneeUserId" in w.body) || w.body.assigneeUserId === null, "never assigned to the person");
+        assert.strictEqual(b.card.assigneeAgentId, "agent-em");
+        assert.strictEqual(b.card.assigneeUserId, null);
+        if (said !== "blocked") assert.match(w.body.comment, /coordinator seat .*\((No Such Seat|Engineering Manager Two)\) is not on the board/);
+      });
+      await check(`no coordinator seat (${seats}): a ${said} answer stays blocked with the seat across checkout and two unchanged wakes on reloaded pollers`, async () => {
+        const b = board({ createdBy: { createdByAgentId: null, createdByUserId: "user-avery" }, seats: seats === "refused" ? "refused" : "ok" });
+        const extra = { coordinator: seats === "refused" ? "Engineering Manager Two" : "No Such Seat", stateStore: memStore() };
+        await seat(b, async () => answer, extra).tick();
+        const seen = [b.card.status];
+        for (const r of ["r2", "r3"]) {
+          b.wake(r);
+          await seat(b, async () => { throw new Error("an unchanged wake must not run the ask again"); }, extra).tick();
+          seen.push(b.card.status);
+          assert.strictEqual(b.card.assigneeAgentId, "agent-em", `${r}: the seat keeps it`);
+          assert.strictEqual(b.card.assigneeUserId, null, `${r}: never the person's`);
+          assert.ok(!b.writes.some((w) => w.runId === r && (w.body.executionPolicy || w.body.assigneeUserId)), `${r}: no review path or hand-off`);
+        }
+        assert.deepStrictEqual(seen, ["blocked", "blocked", "blocked"]);
+      });
+    }
+  }
 
   await check("a policy setting is <caseId>/<documentKey>", async () => {
     assert.deepStrictEqual(parsePolicy(`${POLICY.caseId}/task-completion`), POLICY);

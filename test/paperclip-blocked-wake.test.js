@@ -143,6 +143,34 @@ const me = { id: "agent-em", name: "Engineering Manager" };
     assert.strictEqual(b.card.blockedTransitionAt, clock, "the blocked clock moved");
   });
 
+  // A seat never hands a raw blocked card to a person: the board key every tool
+  // files with makes the VP the creator, so it goes to the coordinator instead.
+  await check("a plain block on a card a person created goes to the coordinator seat, who coordinates it, never to the person", async () => {
+    const b = board({ by: { createdByAgentId: null, createdByUserId: "user-avery" } }), seat = seatOn(b, { coordinator: "Product Owner" });
+    await seat(async () => STUCK).tick();
+    assert.strictEqual(b.card.status, "blocked");
+    assert.strictEqual(b.card.assigneeAgentId, "agent-po", JSON.stringify(b.writes));
+    assert.strictEqual(b.card.assigneeUserId, null);
+    assert.match(visible(b).at(-1).body, /goes back to Product Owner, who coordinates it/);
+  });
+
+  await check("the coordinator seat itself keeps today's hand-back to the person who created the card", async () => {
+    const b = board({ by: { createdByAgentId: null, createdByUserId: "user-avery" } }), seat = seatOn(b);
+    const answer = async () => STUCK;
+    await seat(answer).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-em", "the first write keeps the card");
+    b.wake("r2"); await seat(answer).tick();
+    assert.strictEqual(b.card.assigneeUserId, "user-avery", JSON.stringify(b.writes));
+    assert.match(visible(b).at(-1).body, /who created it/);
+  });
+
+  await check("a card an agent created still goes back to that agent, not the coordinator", async () => {
+    const b = board(), seat = seatOn(b, { coordinator: "Engineering Manager Two" });
+    await seat(async () => STUCK).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-po", JSON.stringify(b.writes));
+    assert.match(visible(b).at(-1).body, /who created it/);
+  });
+
   await check("a card blocked earlier with the bot as holder is handed to its creator on the next wake", async () => {
     const b = board(), seat = seatOn(b);
     // The block of an older version: the bot holds the card.

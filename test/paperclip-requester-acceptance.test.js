@@ -219,7 +219,11 @@ const seat = (b, answer, extra = {}) => createPaperclipPoller({ url: "https://bo
         const seen = [b.card.status];
         for (const r of ["r2", "r3"]) {
           b.wake(r);
-          await seat(b, async () => { throw new Error("an unchanged wake must not run the ask again"); }, extra).tick();
+          // Counted, never thrown: the poller catches an answer's throw and
+          // blocks on it, so a throwing stub would pass a rerun (TL S3 on #208).
+          let reruns = 0;
+          await seat(b, async () => { reruns++; return answer; }, extra).tick();
+          assert.strictEqual(reruns, 0, `${r}: an unchanged wake never runs the ask again`);
           seen.push(b.card.status);
           assert.strictEqual(b.card.assigneeAgentId, "agent-em", `${r}: the seat keeps it`);
           assert.strictEqual(b.card.assigneeUserId, null, `${r}: never the person's`);

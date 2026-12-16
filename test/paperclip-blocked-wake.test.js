@@ -164,6 +164,15 @@ const me = { id: "agent-em", name: "Engineering Manager" };
     assert.match(visible(b).at(-1).body, /who created it/);
   });
 
+  await check("with no coordinator seat on the board, a card a person created stays with the seat on every wake, never reaching the person", async () => {
+    const b = board({ by: { createdByAgentId: null, createdByUserId: "user-avery" } }), seat = seatOn(b, { coordinator: "No Such Seat" });
+    const answer = async () => STUCK;
+    await seat(answer).tick();
+    for (const r of ["r2", "r3"]) { b.wake(r); await seat(answer).tick(); }
+    assert.strictEqual(b.card.assigneeUserId ?? null, null, JSON.stringify(b.writes));
+    assert.ok(!visible(b).some((c) => /goes back to/.test(c.body)), "a hand-back was announced");
+  });
+
   await check("a card an agent created still goes back to that agent, not the coordinator", async () => {
     const b = board(), seat = seatOn(b, { coordinator: "Engineering Manager Two" });
     await seat(async () => STUCK).tick();

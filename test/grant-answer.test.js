@@ -15,13 +15,17 @@ const silent = { info() {}, warn() {}, error() {}, child() { return silent; } };
 const OPERATOR = "user-operator";
 const GRANT_TITLE = ["R", "ay"].join("") + " decision for SLA-10: production grant for acme/app#7";
 
-function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [] } = {}) {
+const MARKER = "<!-- operator-ask kind=grant ref=acme/app#7 key=ask-key-1 -->";
+const DESCRIPTOR = { owner: { agentId: "agent-em" }, action: "Production grant for acme/app#7: the operator answers on this card." };
+// marked: the ask is a marked comment on the origin card (no grant card); markBy 'agent' (the EM) or 'user' (a forged mark).
+function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent" } = {}) {
   const ctl = { failGh: false };
-  const origin = { id: "o-1", identifier: "SLA-10", title: "Ship it", status: "blocked", assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByUserId: OPERATOR, blockedBy: blockedOnGrant ? [{ id: "g-1" }] : [], requestDepth: 0 };
+  const origin = { id: "o-1", identifier: "SLA-10", title: "Ship it", status: "blocked", assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByUserId: OPERATOR, blockedBy: blockedOnGrant && !marked ? [{ id: "g-1" }] : [], requestDepth: 0, ...(marked ? { unblockDescriptor: DESCRIPTOR } : {}) };
   const grant = { id: "g-1", identifier: "SLA-11", title: GRANT_TITLE, status: "todo", assigneeUserId: OPERATOR, assigneeAgentId: null, createdAt: "2026-01-02T00:00:00Z",
     description: "Decision needed for SLA-10.\n\n**Decision**\nGrant production for acme/app#7?\n\n**Evidence**\nDev verified.\n\n**Recommendation**\nYes, ship it." };
   const grant2 = { ...grant, id: "g-2", identifier: "SLA-12", title: GRANT_TITLE.replace("#7", "#8"), description: grant.description.replace("#7", "#8") };
   const comments = { "o-1": [], "g-1": [], "g-2": [] }, writes = [], gh = [];
+  if (marked) comments["o-1"].push({ id: "mark1", body: `Needs a production grant.\n\n${MARKER}`, ...(markBy === "agent" ? { authorAgentId: "agent-em" } : { authorUserId: OPERATOR, authorAgentId: null }), createdAt: "2026-01-02T00:00:00Z" });
   let t = 0; const now = () => new Date(Date.parse("2026-01-03T00:00:00Z") + ++t * 1000).toISOString();
   const ok = (v) => ({ ok: true, text: async () => JSON.stringify(v) });
   const fetch = async (url, init = {}) => {
@@ -29,9 +33,10 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
     if (path === "/agents/me") return ok({ id: "agent-em", name: "EM", companyId: "co-1" });
     if (path === "/companies/co-1/agents") return ok([{ id: "agent-em", name: "EM" }]);
     if (path === "/companies/co-1/user-directory") return ok({ users: [] });
-    if (path === "/agents/me/inbox-lite") return ok([{ id: "o-1", status: "blocked", unresolvedBlockerIssueIds: ["g-1"] }]);
+    if (path === "/agents/me/inbox-lite") return ok([{ id: "o-1", status: "blocked", unresolvedBlockerIssueIds: marked ? [] : ["g-1"] }]);
+    if (path.startsWith("/companies/co-1/issues?assigneeAgentId=agent-em&status=blocked")) return ok(marked && origin.status === "blocked" ? [origin] : []);
     if (path.startsWith("/companies/co-1/issues")) return ok(path.includes("production") ? (extraGrant ? [grant, grant2] : [grant]) : []);
-    if (path === "/issues/g-1/interactions") return ok(interactions);
+    if (path === "/issues/g-1/interactions" || path === "/issues/o-1/interactions") return ok(interactions);
     if (path === "/issues/o-1/runs") return ok([{ id: "r1", agentId: "agent-em", status: "running" }]);
     if (path === "/heartbeat-runs/r1") return ok({ contextSnapshot: {} });
     const m = path.match(/^\/issues\/([^/]+)(\/comments|\/activity|\/runs)?$/);
@@ -49,6 +54,7 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
       return ok(comments[card.id]);
     }
     if (m[2] === "/activity") return ok([]);
+    if (init.method === "PATCH") { const b = JSON.parse(init.body); writes.push({ card: card.id, patch: b }); Object.assign(card, b); if (b.status && b.status !== "blocked") delete card.unblockDescriptor; return ok(card); }
     return ok(card);
   };
   const ghFake = async (args) => {
@@ -58,12 +64,12 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
     return "";
   };
   const poller = createPaperclipPoller({ url: "http://b", apiKey: "k", stateFile: join(mkdtempSync(join(tmpdir(), "grant-")), "s.json"), log: silent, fetch,
-    grant: { gh: ghFake, operator: OPERATOR }, ...(onGrantAsks ? { onGrantAsks } : {}), answer: async () => "MODEL RAN" });
+    grant: { gh: ghFake, operator: OPERATOR, em: "agent-em" }, ...(onGrantAsks ? { onGrantAsks } : {}), answer: async () => "MODEL RAN" });
   const operator = (card, body) => comments[card].push({ id: `operator${comments[card].length}${card}`, body, authorUserId: OPERATOR, authorAgentId: null, createdAt: now() });
   return { poller, operator, writes, gh, ctl, comments };
 }
 const labelled = (w) => w.gh.some((a) => a.startsWith("issue edit 7 -R acme/app --add-label deliver-to-prod"));
-const quoted = (w, text) => w.gh.some((a) => a.startsWith("issue comment 7") && a.includes(`${["R", "ay"].join("")}, verbatim: "${text}"`) && a.includes("SLA-11") && a.includes("CT"));
+const quoted = (w, text) => w.gh.some((a) => a.startsWith("issue comment 7") && a.includes(`${["R", "ay"].join("")}, verbatim: "${text}"`) && /SLA-1[01]/.test(a) && a.includes("CT"));
 const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body));
 
 (async () => {
@@ -210,6 +216,46 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
     assert.ok(cards.every((c) => msgs.filter((m) => m.includes(c.link)).length === 1));
     await announceGrantAsks({ registry, cards, channelId: "c", send: async (t) => { msgs.push(t); return { id: "z" }; } });
     assert.equal(msgs.filter((m) => m.includes("#interaction-")).length, msgs.length - 0 && msgs.length);
+  });
+  // The producer-consumer contract (no separate grant card, 2026-12-17): the ask is a marked comment by the EM on the origin card,
+  // blocked on an EM-owned descriptor, with the Confirm/Decline interaction on that card. Each row is one thing the operator may do.
+  const click = (status, by = OPERATOR, key = "grant-confirm:o-1") => [{ id: "i-1", kind: "request_confirmation", idempotencyKey: key, status, resolvedByUserId: by, resolvedAt: "2026-01-04T00:00:00Z" }];
+  const released = (w) => w.writes.some((x) => x.card === "o-1" && x.patch?.status === "todo");
+  const labelWrites = (w) => w.gh.filter((a) => a.includes("--add-label"));
+  const rows = [
+    { name: "his yes in a comment records the grant, answers on the card and releases it", opts: {}, say: "yes, please deliver to prod", label: true, release: true, reply: /Recorded your go/ },
+    { name: "his Confirm click records the grant as a click, not his words, and releases the card", opts: { interactions: click("accepted") }, label: true, release: true, click: true },
+    { name: "his Decline click records no grant, says so, and releases the card", opts: { interactions: click("rejected") }, label: false, release: true, reply: /Recorded your decline/ },
+    { name: "a yes written before the ask is not an answer to it", opts: {}, early: "yes", label: false, release: false },
+    { name: "an unclear reply records nothing, asks for yes or no, keeps the card held", opts: {}, say: "wait until Monday", label: false, release: false, reply: /neither a clear yes/ },
+    { name: "another person's Confirm click is never his", opts: { interactions: click("accepted", "someone-else") }, label: false, release: false },
+    { name: "a click on another key is never the grant's", opts: { interactions: click("accepted", OPERATOR, "staging-check:o-1") }, label: false, release: false },
+    { name: "an agent's yes is not his", opts: {}, agentSays: "yes", label: false, release: false },
+    { name: "a mark written by a person makes no ask: his yes under it records nothing", opts: { markBy: "user" }, say: "yes", label: false, release: false },
+  ];
+  for (const r of rows) {
+    await check(`marked ask on the origin card: ${r.name}`, async () => {
+      const w = world({ marked: true, ...r.opts });
+      if (r.early) w.comments["o-1"].unshift({ id: "early", body: r.early, authorUserId: OPERATOR, authorAgentId: null, createdAt: "2026-01-01T12:00:00Z" });
+      if (r.say) w.operator("o-1", r.say);
+      if (r.agentSays) w.comments["o-1"].push({ id: "ag", body: r.agentSays, authorAgentId: "agent-em", authorUserId: null, createdAt: "2026-01-03T00:00:10Z" });
+      await w.poller.tick(); await w.poller.tick();
+      assert.equal(labelWrites(w).length, r.label ? 1 : 0, w.gh.join("|"));
+      assert.equal(released(w), r.release, JSON.stringify(w.writes));
+      if (r.reply) assert.ok(w.writes.some((x) => x.card === "o-1" && r.reply.test(x.body)), JSON.stringify(w.writes));
+      if (r.click) assert.ok(w.gh.some((a) => /clicked Confirm on the decision in Paperclip/.test(a) && !/verbatim/.test(a)), w.gh.join("|"));
+    });
+  }
+  await check("marked ask: his yes is recorded once across polls and the release is not repeated", async () => {
+    const w = world({ marked: true }); w.operator("o-1", "yes");
+    await w.poller.tick(); await w.poller.tick(); await w.poller.tick();
+    assert.equal(labelWrites(w).length, 1);
+    assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 1);
+  });
+  await check("older cards still work: a separate card assigned to him is read as before", async () => {
+    const w = world(); w.operator("g-1", "yes");
+    await w.poller.tick();
+    assert.equal(labelWrites(w).length, 1);
   });
   console.log(`${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

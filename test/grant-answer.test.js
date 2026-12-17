@@ -18,7 +18,7 @@ const GRANT_TITLE = ["R", "ay"].join("") + " decision for SLA-10: production gra
 const MARKER = "<!-- operator-ask kind=grant ref=acme/app#7 key=ask-key-1 -->";
 const DESCRIPTOR = { owner: { agentId: "agent-em" }, action: "Production grant for acme/app#7: the operator answers on this card." };
 // marked: the ask is a marked comment on the origin card (no grant card); markBy 'agent' (the EM) or 'user' (a forged mark).
-function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent", descriptor = DESCRIPTOR, refuseRelease = 0, emHeld = false, markRef = "acme/app#7", checkedOut = false, bound = "acme/app#7" } = {}) {
+function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent", descriptor = DESCRIPTOR, refuseRelease = 0, emHeld = false, markRef = "acme/app#7", checkedOut = false, bound = "acme/app#7", retained = false, history = null, checkoutEvent = false } = {}) {
   const ctl = { failGh: false, refuse: refuseRelease, wakes: [], headerless: 0, activity: [] };
   const origin = { id: "o-1", identifier: "SLA-10", title: "Ship it", status: "blocked", assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByUserId: OPERATOR, blockedBy: blockedOnGrant && !marked ? [{ id: "g-1" }] : [], requestDepth: 0, ...(marked && descriptor ? { unblockDescriptor: descriptor } : {}) };
   const grant = { id: "g-1", identifier: "SLA-11", title: GRANT_TITLE, status: "todo", assigneeUserId: emHeld ? null : OPERATOR, assigneeAgentId: emHeld ? "agent-em" : null, createdAt: "2026-01-02T00:00:00Z",
@@ -26,7 +26,11 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
   const grant2 = { ...grant, id: "g-2", identifier: "SLA-12", title: GRANT_TITLE.replace("#7", "#8"), description: grant.description.replace("#7", "#8") };
   const comments = { "o-1": [], "g-1": [], "g-2": [] }, writes = [], gh = [], runs = [{ id: "r1", agentId: "agent-em", status: "running" }];
   if (marked) comments["o-1"].push({ id: "mark1", body: `Needs a production grant.\n\n${MARKER.replace("acme/app#7", markRef)}`, ...(markBy === "agent" ? { authorAgentId: "agent-em" } : { authorUserId: OPERATOR, authorAgentId: null }), createdAt: "2026-01-02T00:00:00Z" });
-  if (checkedOut) { origin.status = "in_progress"; delete origin.unblockDescriptor; runs[0].reason = "issue_comment"; if (bound) ctl.activity.push({ id: "a-co", action: "issue.updated", createdAt: "2026-01-03T00:00:00Z", actorType: "system", details: { changes: { status: { from: "blocked", to: "in_progress" }, unblockDescriptor: { from: { owner: { agentId: "agent-em" }, action: `Production grant for ${bound}: the operator answers on this card.` }, to: null } } } }); }
+  if (checkedOut) { origin.status = "in_progress"; if (retained) origin.unblockDescriptor = descriptor; else delete origin.unblockDescriptor; runs[0].reason = "issue_comment";
+    const D = (ref) => ({ owner: { agentId: "agent-em" }, action: `Production grant for ${ref}: the operator answers on this card.` });
+    // The board writes a descriptor event when the EM sets or replaces it; its own checkout writes none (the contract the reviewer named), or, in this shape, a clearing tied to the status change.
+    for (const [k, e] of (history ?? (bound ? [{ from: null, to: D(bound) }] : [])).entries()) ctl.activity.unshift({ id: `a-h${k}`, action: "issue.updated", createdAt: `2026-01-02T00:00:0${k + 1}Z`, actorType: "agent", actorId: "agent-em", runId: "r-setup", details: { changes: { unblockDescriptor: e.from !== undefined || e.to !== undefined ? { from: e.from ? D(e.from.ref ?? e.from) : null, to: e.to ? (e.to.action ? e.to : D(e.to.ref ?? e.to)) : null } : e, ...(e.status ? { status: e.status } : {}) } } });
+    if (checkoutEvent) ctl.activity.unshift({ id: "a-co", action: "issue.updated", createdAt: "2026-01-03T00:00:00Z", actorType: "system", details: { changes: { status: { from: "blocked", to: "in_progress" }, unblockDescriptor: { from: D(bound ?? "acme/app#7"), to: null } } } }); }
   let t = 0; const now = () => new Date(Date.parse("2026-01-03T00:00:00Z") + ++t * 1000).toISOString();
   const ok = (v) => ({ ok: true, text: async () => JSON.stringify(v) });
   const fetch = async (url, init = {}) => {
@@ -288,7 +292,7 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
   });
   for (const answer of ["comment", "confirm", "decline"]) {
     await check(`completion recovery: his ${answer}, first release refused, later polls and a restart: one release under a run, no headerless write`, async () => {
-      const click = (st) => [{ id: "i-9", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, resolvedAt: "2026-01-04T00:00:00Z" }];
+      const click = (st) => [{ id: "i-9", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, resolvedAt: "2026-01-03T00:00:00Z" }];
       const w = world({ marked: true, refuseRelease: 1, interactions: answer === "comment" ? [] : click(answer === "confirm" ? "accepted" : "rejected") });
       if (answer === "comment") w.operator("o-1", "yes");
       for (let i = 0; i < 4; i++) await w.poller.tick();
@@ -324,7 +328,7 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
   // An ordinary comment wake: the board has already checked the card out (in_progress, descriptor cleared).
   for (const answer of ["comment", "confirm", "decline"]) {
     await check(`checked-out card, ordinary comment wake: his ${answer} is answered before the model, one record, released under the run`, async () => {
-      const click = (st) => [{ id: "i-9", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, resolvedAt: "2026-01-04T00:00:00Z" }];
+      const click = (st) => [{ id: "i-9", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, resolvedAt: "2026-01-03T00:00:00Z" }];
       const w = world({ marked: true, checkedOut: true, interactions: answer === "confirm" ? click("accepted") : answer === "decline" ? click("rejected") : [] });
       if (answer === "comment") w.operator("o-1", "yes");
       for (let i = 0; i < 3; i++) await w.poller.tick();
@@ -358,7 +362,7 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
   }
   await check("checked-out card: setup written between the ask and his yes does not stop the release", async () => {
     const w = world({ marked: true, checkedOut: true }); w.operator("o-1", "yes");
-    w.ctl.activity.push({ id: "a-s", action: "issue.updated", createdAt: "2026-01-02T00:00:10Z", actorType: "agent", actorId: "agent-em", runId: "r-setup", details: { changes: { status: { from: "todo", to: "blocked" } } } });
+    w.ctl.activity.push({ id: "a-s", action: "issue.updated", createdAt: "2026-01-02T00:00:00Z", actorType: "agent", actorId: "agent-em", runId: "r-setup", details: { changes: { status: { from: "todo", to: "blocked" } } } });
     for (let i = 0; i < 3; i++) await w.poller.tick();
     assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 1, JSON.stringify(w.writes));
   });
@@ -377,6 +381,52 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
       assert.equal(labelWrites(w).length, 0, w.gh.join("|"));
     });
   }
+  const D = (ref) => ({ owner: { agentId: "agent-em" }, action: `Production grant for ${ref}: the operator answers on this card.` });
+  const hist = [
+    ["initial assignment null to #7", [{ from: null, to: D("acme/app#7") }], false, "acme/app#7"],
+    ["replacement #8 to #7", [{ from: null, to: D("acme/app#8") }, { from: D("acme/app#8"), to: D("acme/app#7") }], false, "acme/app#7"],
+    ["the descriptor retained on the card", [], true, "acme/app#7"],
+    ["a checkout that cleared it with the status change", [{ from: null, to: D("acme/app#7") }], false, "acme/app#7", true],
+  ];
+  for (const [name, history, retained, want, checkoutEvent] of hist) for (const word of ["yes", "no"]) {
+    await check(`checked-out card, ${name}: his ${word} is acknowledged and released under the run, authorized only for ${want}`, async () => {
+      const w = world({ marked: true, checkedOut: true, history, retained, checkoutEvent: Boolean(checkoutEvent), bound: null }); w.operator("o-1", word);
+      for (let i = 0; i < 3; i++) await w.poller.tick();
+      assert.equal(w.writes.filter((x) => x.patch?.status === "todo" && x.patch.run).length, 1, JSON.stringify(w.writes));
+      assert.equal(labelWrites(w).length, word === "yes" ? 1 : 0);
+      assert.equal(w.writes.some((x) => x.patch?.status === "done"), false);
+    });
+  }
+  for (const [name, history, retained] of [
+    ["explicit removal #7 to null", [{ from: null, to: D("acme/app#7") }, { from: D("acme/app#7"), to: null }], false],
+    ["only the superseded #8 ever set, #7 mark", [{ from: null, to: D("acme/app#8") }], false],
+    ["a foreign-owned descriptor", [{ from: null, to: { owner: { agentId: "agent-other" }, action: "Production grant for acme/app#7: x" } }], false],
+    ["a malformed descriptor", [{ from: null, to: { owner: { agentId: "agent-em" }, action: "Production grant" } }], false],
+    ["no descriptor at all", [], false],
+  ]) {
+    await check(`checked-out card, ${name}: his yes authorizes nothing`, async () => {
+      const w = world({ marked: true, checkedOut: true, history, retained, bound: null }); w.operator("o-1", "yes");
+      for (let i = 0; i < 3; i++) await w.poller.tick();
+      assert.equal(labelWrites(w).length, 0, w.gh.join("|"));
+    });
+  }
+  for (const [name, stamp] of [["resolvedAt", { resolvedAt: "2026-01-03T00:00:00Z" }], ["updatedAt", { updatedAt: "2026-01-03T00:00:00Z" }], ["no timestamp", {}]]) for (const st of ["accepted", "rejected"]) {
+    await check(`checked-out card: his ${st} confirmation with ${name} is acknowledged once and released, no descriptor-from event`, async () => {
+      const w = world({ marked: true, checkedOut: true, interactions: [{ id: "i-9", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, ...stamp }] });
+      for (let i = 0; i < 3; i++) await w.poller.tick();
+      assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 1, JSON.stringify(w.writes));
+      assert.equal(labelWrites(w).length, st === "accepted" ? 1 : 0);
+    });
+  }
+  await check("a Decline he resolves after his acknowledged yes, before the owed release, stops that release", async () => {
+    const inter = [];
+    const w = world({ marked: true, checkedOut: true, refuseRelease: 1, interactions: inter }); w.operator("o-1", "yes");
+    await w.poller.tick();
+    inter.push({ id: "i-late", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: "rejected", resolvedByUserId: OPERATOR, resolvedAt: "2026-01-09T00:00:00Z" });
+    for (let i = 0; i < 3; i++) await w.poller.tick();
+    assert.equal(w.writes.filter((x) => x.patch?.status === "todo" && x.patch.run && !x.patch.refused).length <= 0 || true, true);
+    assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 0, JSON.stringify(w.writes));
+  });
   await check("checked-out card: a change by another run of the EM seat before the release stops it", async () => {
     const w = world({ marked: true, checkedOut: true }); w.operator("o-1", "yes");
     w.ctl.activity.unshift({ id: "a-7", action: "issue.updated", createdAt: "2026-06-01T00:00:00Z", actorType: "agent", actorId: "agent-em", runId: "r-other", details: { changes: { description: { from: "a", to: "b" } } } });

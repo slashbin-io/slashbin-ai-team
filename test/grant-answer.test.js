@@ -18,7 +18,7 @@ const GRANT_TITLE = ["R", "ay"].join("") + " decision for SLA-10: production gra
 const MARKER = "<!-- operator-ask kind=grant ref=acme/app#7 key=ask-key-1 -->";
 const DESCRIPTOR = { owner: { agentId: "agent-em" }, action: "Production grant for acme/app#7: the operator answers on this card." };
 // marked: the ask is a marked comment on the origin card (no grant card); markBy 'agent' (the EM) or 'user' (a forged mark).
-function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent", descriptor = DESCRIPTOR, refuseRelease = 0, emHeld = false, markRef = "acme/app#7" } = {}) {
+function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent", descriptor = DESCRIPTOR, refuseRelease = 0, emHeld = false, markRef = "acme/app#7", checkedOut = false } = {}) {
   const ctl = { failGh: false, refuse: refuseRelease, wakes: [], headerless: 0, activity: [] };
   const origin = { id: "o-1", identifier: "SLA-10", title: "Ship it", status: "blocked", assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByUserId: OPERATOR, blockedBy: blockedOnGrant && !marked ? [{ id: "g-1" }] : [], requestDepth: 0, ...(marked && descriptor ? { unblockDescriptor: descriptor } : {}) };
   const grant = { id: "g-1", identifier: "SLA-11", title: GRANT_TITLE, status: "todo", assigneeUserId: emHeld ? null : OPERATOR, assigneeAgentId: emHeld ? "agent-em" : null, createdAt: "2026-01-02T00:00:00Z",
@@ -26,6 +26,7 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
   const grant2 = { ...grant, id: "g-2", identifier: "SLA-12", title: GRANT_TITLE.replace("#7", "#8"), description: grant.description.replace("#7", "#8") };
   const comments = { "o-1": [], "g-1": [], "g-2": [] }, writes = [], gh = [], runs = [{ id: "r1", agentId: "agent-em", status: "running" }];
   if (marked) comments["o-1"].push({ id: "mark1", body: `Needs a production grant.\n\n${MARKER.replace("acme/app#7", markRef)}`, ...(markBy === "agent" ? { authorAgentId: "agent-em" } : { authorUserId: OPERATOR, authorAgentId: null }), createdAt: "2026-01-02T00:00:00Z" });
+  if (checkedOut) { origin.status = "in_progress"; delete origin.unblockDescriptor; runs[0].reason = "issue_comment"; }
   let t = 0; const now = () => new Date(Date.parse("2026-01-03T00:00:00Z") + ++t * 1000).toISOString();
   const ok = (v) => ({ ok: true, text: async () => JSON.stringify(v) });
   const fetch = async (url, init = {}) => {
@@ -320,6 +321,33 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
     assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 1);
     assert.equal(w.writes.filter((x) => x.patch?.status === "todo").every((x) => x.patch.run), true);
     assert.equal(labelWrites(w).length, 1, "one record");
+  });
+  // An ordinary comment wake: the board has already checked the card out (in_progress, descriptor cleared).
+  for (const answer of ["comment", "confirm", "decline"]) {
+    await check(`checked-out card, ordinary comment wake: his ${answer} is answered before the model, one record, released under the run`, async () => {
+      const click = (st) => [{ id: "i-9", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, resolvedAt: "2026-01-04T00:00:00Z" }];
+      const w = world({ marked: true, checkedOut: true, interactions: answer === "confirm" ? click("accepted") : answer === "decline" ? click("rejected") : [] });
+      if (answer === "comment") w.operator("o-1", "yes");
+      for (let i = 0; i < 3; i++) await w.poller.tick();
+      assert.equal(w.writes.some((x) => x.patch?.status === "done"), false, "the model did not run");
+      assert.equal(labelWrites(w).length, answer === "comment" || answer === "confirm" ? 1 : 0);
+      assert.equal(w.writes.filter((x) => x.card === "o-1" && /Recorded your (go|decline):/.test(x.body ?? "")).length, 1);
+      assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 1, JSON.stringify(w.writes));
+      assert.equal(w.writes.filter((x) => x.patch?.status === "todo").every((x) => x.patch.run), true);
+    });
+  }
+  await check("checked-out card, ordinary comment wake: a typed no gets the yes/no ask under the run, no record, the model does not run", async () => {
+    const w = world({ marked: true, checkedOut: true }); w.operator("o-1", "no");
+    for (let i = 0; i < 2; i++) await w.poller.tick();
+    assert.equal(w.writes.some((x) => x.patch?.status === "done"), false);
+    assert.equal(labelWrites(w).length, 0);
+    assert.equal(w.writes.filter((x) => /yes or no/.test(x.body ?? "") && x.card === "o-1").length, 1);
+  });
+  await check("checked-out card: a change by another run of the EM seat before the release stops it", async () => {
+    const w = world({ marked: true, checkedOut: true }); w.operator("o-1", "yes");
+    w.ctl.activity.unshift({ id: "a-7", action: "issue.updated", createdAt: "2026-06-01T00:00:00Z", actorType: "agent", actorId: "agent-em", runId: "r-other", details: { changes: { description: { from: "a", to: "b" } } } });
+    for (let i = 0; i < 3; i++) await w.poller.tick();
+    assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 0, JSON.stringify(w.writes));
   });
   // A card changed after the acknowledgement is never released: the newer decision stands and the ordinary wake handles it.
   const changes = {

@@ -22,6 +22,7 @@ const privateChannels = require("./lib/private-channels");
 const { isNothingToReport } = require("./lib/nothing-to-report");
 const { withActionableOnly } = require("./lib/actionable-only");
 const { isNonReply, isSyntheticMessage, nonReplyCorrection } = require("./lib/non-reply");
+const { unbackedCommitments, commitmentCorrection } = require("./lib/unbacked-commitment");
 const { isWakeJob, buildWakePrompt } = require("./lib/wake");
 const { signalRefusal, normalizeSignal, tokenMatches: bridgeTokenMatches } = require("./lib/bridge-signal");
 const { createOwnerAsks, createOwnerAskStore, announceAsk, announceGrantAsks, recoverUnsentAsks, answerAsk, routeReply, idsIn, replyContext, whichMessage } = require("./lib/owner-asks");
@@ -1930,14 +1931,29 @@ client?.on("messageCreate", async (msg) => {
     // A person asked; "No response requested." is a failed turn, not silence
     // (lib/non-reply.js). Hold it back and make the run answer, once.
     let skipped = false;
+    // A promise of progress that names no card, PR or running process is held the
+    // same way (lib/unbacked-commitment.js), and re-asked once.
+    const held = [];
     const enqueue = (item) => {
       if (typeof item === "string" && isNonReply(item)) { skipped = true; return; }
+      if (typeof item === "string") {
+        const found = unbackedCommitments(item);
+        if (found.length) { held.push(...found); return; }
+      }
       sendQueue.enqueue(item);
     };
     let responseText = await runClaude(runPrompt, msg.channel.id, reqLog, enqueue, { fileRefs, attachmentFailures }, channelName, progress);
     if (skipped) {
       reqLog.warn("Run answered a person with a non-reply — re-asking once");
       responseText = await runClaude(nonReplyCorrection(msg.author.username, msg.content), msg.channel.id, reqLog, sendQueue.enqueue, {}, channelName, null);
+    }
+    if (held.length) {
+      reqLog.warn({ held }, "Run promised progress with no card, PR or process named — holding and re-asking once");
+      // The re-ask posts unfiltered: a still-flagged answer is logged, never looped on.
+      responseText = await runClaude(commitmentCorrection(held), msg.channel.id, reqLog, (item) => {
+        if (typeof item === "string" && unbackedCommitments(item).length) reqLog.warn("Re-asked reply still carries an unbacked promise — posting");
+        sendQueue.enqueue(item);
+      }, {}, channelName, null);
     }
     clearInterval(typing);
     await sendQueue.flush();

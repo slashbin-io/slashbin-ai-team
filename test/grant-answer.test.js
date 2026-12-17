@@ -33,13 +33,14 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
     if (path === "/agents/me") return ok({ id: "agent-em", name: "EM", companyId: "co-1" });
     if (path === "/companies/co-1/agents") return ok([{ id: "agent-em", name: "EM" }]);
     if (path === "/companies/co-1/user-directory") return ok({ users: [] });
-    if (path === "/agents/me/inbox-lite") return ok([{ id: "o-1", status: "blocked", unresolvedBlockerIssueIds: marked ? [] : ["g-1"] }]);
+    if (path === "/agents/me/inbox-lite") return ok([{ id: "o-1", status: origin.status, unresolvedBlockerIssueIds: marked ? [] : ["g-1"] }]);
     if (path.startsWith("/companies/co-1/issues?assigneeAgentId=agent-em&status=blocked")) return ok(marked && origin.status === "blocked" ? [origin] : []);
+    if (path.startsWith("/companies/co-1/issues?assigneeAgentId=agent-em&status=in_progress")) return ok(marked && origin.status === "in_progress" ? [origin] : []);
     if (path.startsWith("/companies/co-1/issues")) return ok(path.includes("production") ? (extraGrant ? [grant, grant2] : [grant]) : []);
     if (path === "/issues/g-1/interactions" || path === "/issues/o-1/interactions") return ok(interactions);
     if (path === "/issues/o-1/runs") return ok(runs);
-    if (path.startsWith("/heartbeat-runs/")) return ok({ contextSnapshot: {} });
-    if (path === "/agents/agent-em/wakeup") { const b = JSON.parse(init.body); ctl.wakes.push(b.reason); runs.push({ id: `r${runs.length + 1}`, agentId: "agent-em", status: "running" }); return ok({}); }
+    if (path.startsWith("/heartbeat-runs/")) return ok({ contextSnapshot: { wakeReason: runs.find((r) => path.endsWith(r.id))?.reason ?? null } });
+    if (path === "/agents/agent-em/wakeup") { const b = JSON.parse(init.body); ctl.wakes.push(b.reason); runs.push({ id: `r${runs.length + 1}`, agentId: "agent-em", status: "running", reason: b.reason }); if (origin.status === "blocked") { origin.status = "in_progress"; delete origin.unblockDescriptor; } return ok({}); }
     const m = path.match(/^\/issues\/([^/]+)(\/comments|\/activity|\/runs)?$/);
     if (!m) return { ok: false, status: 404, text: async () => "" };
     const card = [origin, grant, grant2].find((c) => [c.id, c.identifier].includes(m[1]));
@@ -49,6 +50,7 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
         const body = JSON.parse(init.body).body;
         const run = init.headers["x-paperclip-run-id"] ?? null;
         writes.push({ card: card.id, body, run });
+        const ended = runs.find((r) => r.id === run); if (ended) ended.status = "succeeded"; // a reply under a run ends that run
         comments[card.id].push({ id: `b${writes.length}`, body, authorAgentId: "agent-em", createdAt: now(), createdByRunId: run });
         return ok({});
       }

@@ -19,7 +19,7 @@ const MARKER = "<!-- operator-ask kind=grant ref=acme/app#7 key=ask-key-1 -->";
 const DESCRIPTOR = { owner: { agentId: "agent-em" }, action: "Production grant for acme/app#7: the operator answers on this card." };
 // marked: the ask is a marked comment on the origin card (no grant card); markBy 'agent' (the EM) or 'user' (a forged mark).
 function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent", descriptor = DESCRIPTOR, refuseRelease = 0, emHeld = false, markRef = "acme/app#7" } = {}) {
-  const ctl = { failGh: false, refuse: refuseRelease, wakes: [], headerless: 0 };
+  const ctl = { failGh: false, refuse: refuseRelease, wakes: [], headerless: 0, activity: [] };
   const origin = { id: "o-1", identifier: "SLA-10", title: "Ship it", status: "blocked", assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByUserId: OPERATOR, blockedBy: blockedOnGrant && !marked ? [{ id: "g-1" }] : [], requestDepth: 0, ...(marked && descriptor ? { unblockDescriptor: descriptor } : {}) };
   const grant = { id: "g-1", identifier: "SLA-11", title: GRANT_TITLE, status: "todo", assigneeUserId: emHeld ? null : OPERATOR, assigneeAgentId: emHeld ? "agent-em" : null, createdAt: "2026-01-02T00:00:00Z",
     description: "Decision needed for SLA-10.\n\n**Decision**\nGrant production for acme/app#7?\n\n**Evidence**\nDev verified.\n\n**Recommendation**\nYes, ship it." };
@@ -56,7 +56,7 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
       }
       return ok(comments[card.id]);
     }
-    if (m[2] === "/activity") return ok([]);
+    if (m[2] === "/activity") return ok(ctl.activity);
     if (init.method === "PATCH") { const b = JSON.parse(init.body); if (b.status === "todo" && (!init.headers["x-paperclip-run-id"] || ctl.refuse > 0)) { if (init.headers["x-paperclip-run-id"]) ctl.refuse--; ctl.headerless = (ctl.headerless ?? 0) + (init.headers["x-paperclip-run-id"] ? 0 : 1); return { ok: false, status: 409, text: async () => "cross_issue_influence_run_context_required" }; } if (b.status === "todo") b.run = init.headers["x-paperclip-run-id"] ?? null; writes.push({ card: card.id, patch: b }); Object.assign(card, b); if (b.status && b.status !== "blocked") delete card.unblockDescriptor; return ok(card); }
     return ok(card);
   };
@@ -66,10 +66,11 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
     if (args[1] === "view") return JSON.stringify({ comments: gh.filter((a) => a.startsWith("issue comment")).map((a) => ({ body: a })) });
     return "";
   };
-  const poller = createPaperclipPoller({ url: "http://b", apiKey: "k", stateFile: join(mkdtempSync(join(tmpdir(), "grant-")), "s.json"), log: silent, fetch,
+  const make = () => createPaperclipPoller({ url: "http://b", apiKey: "k", stateFile: join(mkdtempSync(join(tmpdir(), "grant-")), "s.json"), log: silent, fetch,
     grant: { gh: ghFake, operator: OPERATOR, em: "agent-em" }, ...(onGrantAsks ? { onGrantAsks } : {}), answer: async () => "MODEL RAN" });
   const operator = (card, body) => comments[card].push({ id: `operator${comments[card].length}${card}`, body, authorUserId: OPERATOR, authorAgentId: null, createdAt: now() });
-  return { poller, operator, writes, gh, ctl, comments };
+  const out = { poller: make(), operator, writes, gh, ctl, comments, restart: () => { out.poller = make(); } };
+  return out;
 }
 const labelled = (w) => w.gh.some((a) => a.startsWith("issue edit 7 -R acme/app --add-label deliver-to-prod"));
 const quoted = (w, text) => w.gh.some((a) => a.startsWith("issue comment 7") && a.includes(`${["R", "ay"].join("")}, verbatim: "${text}"`) && /SLA-1[01]/.test(a) && a.includes("CT"));
@@ -309,15 +310,35 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
     const rel = calls.find((c) => c.m === "PATCH");
     assert.equal(rel?.run, "run-9", JSON.stringify(calls));
   });
-  await check("a release refused before a restart is completed by a fresh poller from the card alone", async () => {
-    const w = world({ marked: true, refuseRelease: 99 }); w.operator("o-1", "yes");
+  await check("a release refused before a restart is completed by a fresh poller over the same card and runs", async () => {
+    const w = world({ marked: true, refuseRelease: 1 }); w.operator("o-1", "yes");
     await w.poller.tick();
     assert.equal(released(w), false);
-    const w2 = world({ marked: true }); w2.comments["o-1"].push(...w.comments["o-1"].filter((c) => c.id !== "mark1"));
-    await w2.poller.tick();
-    assert.equal(released(w2), true, JSON.stringify(w2.writes));
-    assert.equal(labelWrites(w2).length, 0, "no second record");
+    w.restart(); // a new poller over the same board: the checked-out card, its runs and every comment stay
+    for (let i = 0; i < 3; i++) await w.poller.tick();
+    assert.equal(released(w), true, JSON.stringify(w.writes));
+    assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 1);
+    assert.equal(w.writes.filter((x) => x.patch?.status === "todo").every((x) => x.patch.run), true);
+    assert.equal(labelWrites(w).length, 1, "one record");
   });
+  // A card changed after the acknowledgement is never released: the newer decision stands and the ordinary wake handles it.
+  const changes = {
+    "a hold comment": (w) => w.operator("o-1", "hold on, wait for the fix"),
+    "a revised request": (w) => w.comments["o-1"].push({ id: "mark2", body: `Revised ask.\n\n${MARKER.replace("acme/app#7", "acme/app#8")}`, authorAgentId: "agent-em", createdAt: "2026-02-01T00:00:00Z" }),
+    "a recorded hold by a person": (w) => w.ctl.activity.unshift({ id: "a-9", action: "issue.updated", createdAt: "2026-02-01T00:00:00Z", actorType: "user", actorId: OPERATOR, details: { changes: { status: { from: "in_progress", to: "blocked" } } } }),
+    "an edit of the request": (w) => w.ctl.activity.unshift({ id: "a-8", action: "issue.updated", createdAt: "2026-02-01T00:00:00Z", actorType: "user", actorId: OPERATOR, details: { changes: { description: { from: "a", to: "b" } } } }),
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    await check(`release refused after the acknowledgement: ${name} leaves the card unreleased`, async () => {
+      const w = world({ marked: true, refuseRelease: 1 }); w.operator("o-1", "yes");
+      await w.poller.tick();
+      assert.equal(released(w), false);
+      change(w);
+      for (let i = 0; i < 3; i++) await w.poller.tick();
+      assert.equal(released(w), false, JSON.stringify(w.writes));
+      assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 0);
+    });
+  }
   for (const answer of ["comment", "confirm"]) {
     await check(`legacy grant card held by the EM: his ${answer} records the grant`, async () => {
       const w = world({ emHeld: true, interactions: answer === "confirm" ? [{ id: "i-9", kind: "request_confirmation", idempotencyKey: "grant-confirm:g-1", status: "accepted", resolvedByUserId: OPERATOR, resolvedAt: "2026-01-04T00:00:00Z" }] : [] });

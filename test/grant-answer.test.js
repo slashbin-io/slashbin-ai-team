@@ -19,7 +19,7 @@ const MARKER = "<!-- operator-ask kind=grant ref=acme/app#7 key=ask-key-1 -->";
 const DESCRIPTOR = { owner: { agentId: "agent-em" }, action: "Production grant for acme/app#7: the operator answers on this card." };
 // marked: the ask is a marked comment on the origin card (no grant card); markBy 'agent' (the EM) or 'user' (a forged mark).
 function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent", descriptor = DESCRIPTOR, refuseRelease = 0, emHeld = false, markRef = "acme/app#7", checkedOut = false, bound = "acme/app#7", retained = false, history = null, checkoutEvent = false } = {}) {
-  const ctl = { failGh: false, refuse: refuseRelease, wakes: [], headerless: 0, activity: [] };
+  const ctl = { failInteractions: false, failGh: false, refuse: refuseRelease, wakes: [], headerless: 0, activity: [] };
   const origin = { id: "o-1", identifier: "SLA-10", title: "Ship it", status: "blocked", assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByUserId: OPERATOR, blockedBy: blockedOnGrant && !marked ? [{ id: "g-1" }] : [], requestDepth: 0, ...(marked && descriptor ? { unblockDescriptor: descriptor } : {}) };
   const grant = { id: "g-1", identifier: "SLA-11", title: GRANT_TITLE, status: "todo", assigneeUserId: emHeld ? null : OPERATOR, assigneeAgentId: emHeld ? "agent-em" : null, createdAt: "2026-01-02T00:00:00Z",
     description: "Decision needed for SLA-10.\n\n**Decision**\nGrant production for acme/app#7?\n\n**Evidence**\nDev verified.\n\n**Recommendation**\nYes, ship it." };
@@ -42,7 +42,11 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
     if (path.startsWith("/companies/co-1/issues?assigneeAgentId=agent-em&status=blocked")) return ok(marked && origin.status === "blocked" ? [origin] : []);
     if (path.startsWith("/companies/co-1/issues?assigneeAgentId=agent-em&status=in_progress")) return ok(marked && origin.status === "in_progress" ? [origin] : []);
     if (path.startsWith("/companies/co-1/issues")) return ok(path.includes("production") ? (extraGrant ? [grant, grant2] : [grant]) : []);
-    if (path === "/issues/g-1/interactions" || path === "/issues/o-1/interactions") return ok(interactions);
+    if (path === "/issues/g-1/interactions" || path === "/issues/o-1/interactions") {
+      if (ctl.failInteractions) throw new Error("interactions: HTTP 503");
+      // A box is made after the ask's mark (2026-01-02T00:00:00Z) unless a test says otherwise.
+      return ok(interactions.map((i) => ("createdAt" in i ? i : { createdAt: "2026-01-02T00:00:30Z", ...i })));
+    }
     if (path === "/issues/o-1/runs") return ok(runs);
     if (path.startsWith("/heartbeat-runs/")) return ok({ contextSnapshot: { wakeReason: runs.find((r) => path.endsWith(r.id))?.reason ?? null } });
     if (path === "/agents/agent-em/wakeup") { const b = JSON.parse(init.body); ctl.wakes.push(b.reason); runs.push({ id: `r${runs.length + 1}`, agentId: "agent-em", status: "running", reason: b.reason }); if (origin.status === "blocked") { origin.status = "in_progress"; delete origin.unblockDescriptor; } return ok({}); }
@@ -509,6 +513,48 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
       assert.equal(w.writes.filter((x) => /Released:/.test(x.body ?? "")).length, 0);
     });
   }
+  // Round 1 of the replacement PR. R1: the box is keyed by the origin card, so an older ask's box can still be open when a
+  // newer ask replaces it; its click belongs to the older ask and authorizes nothing for the new one.
+  for (const [name, opts] of [["a replacement naming another ref", { markRef: "acme/app#8", bound: "acme/app#8", descriptor: { owner: { agentId: em }, action: "Production grant for acme/app#8: the operator answers on this card." } }],
+    ["a replacement naming the same ref", {}]]) for (const state of ["blocked", "checked-out"]) for (const st of ["accepted", "rejected"]) {
+    await check(`R1: ${state}, ${name}: the old ask's ${st} click authorizes, acknowledges and releases nothing`, async () => {
+      const w = world({ marked: true, checkedOut: state === "checked-out", ...opts, interactions: [{ id: "i-old", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, resolvedAt: "2026-01-03T00:00:00Z", createdAt: "2026-01-01T12:00:30Z" }] });
+      for (let i = 0; i < 3; i++) await w.poller.tick();
+      assert.equal(labelWrites(w).length, 0, w.gh.join("|"));
+      assert.equal(w.writes.filter((x) => /Recorded your (go|decline)/.test(x.body ?? "")).length, 0, JSON.stringify(w.writes));
+      assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 0, JSON.stringify(w.writes));
+    });
+  }
+  await check("R1: a click on a box with no readable creation time binds to no ask and authorizes nothing", async () => {
+    const w = world({ marked: true, interactions: [{ id: "i-x", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: "accepted", resolvedByUserId: OPERATOR, resolvedAt: "2026-01-03T00:00:00Z", createdAt: undefined }] });
+    for (let i = 0; i < 3; i++) await w.poller.tick();
+    assert.equal(labelWrites(w).length, 0, w.gh.join("|"));
+  });
+  // R2: his yes and then a Decline, both written before the wake dealt with either: the Decline is a newer decision and no release goes over it.
+  for (const [name, shape] of Object.entries(shapes)) for (const st of ["accepted", "rejected"]) for (const state of ["blocked", "checked-out"]) {
+    await check(`R2: ${state}, typed yes then his ${st} click (${name}): nothing is released while the click is unacknowledged`, async () => {
+      const w = world({ marked: true, checkedOut: state === "checked-out", interactions: [{ id: "i-late", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, ...stamp(shape, "2026-01-03T00:00:30Z") }] });
+      w.operator("o-1", "yes");
+      await w.poller.tick();
+      const firstTodo = w.writes.findIndex((x) => x.patch?.status === "todo");
+      const clickAck = w.writes.findIndex((x) => /<!-- grant-answer:i-late -->/.test(x.body ?? ""));
+      assert.ok(firstTodo < 0 || (clickAck >= 0 && clickAck < firstTodo), `released before the click was dealt with: ${JSON.stringify(w.writes)}`);
+    });
+  }
+  for (const word of ["yes", "no"]) for (const state of ["blocked", "checked-out"]) {
+    await check(`R2: ${state}, typed ${word} with his decisions unreadable: no release`, async () => {
+      const w = world({ marked: true, checkedOut: state === "checked-out" }); w.ctl.failInteractions = true; w.operator("o-1", word);
+      for (let i = 0; i < 3; i++) await w.poller.tick();
+      assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 0, JSON.stringify(w.writes));
+    });
+  }
+  await check("R1: an older ask's open box does not stop the owed release of his answer to the current ask", async () => {
+    const w = world({ marked: true, checkedOut: true, refuseRelease: 1, interactions: [{ id: "i-old", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: "rejected", resolvedByUserId: OPERATOR, resolvedAt: "2026-01-09T00:00:00Z", createdAt: "2026-01-01T12:00:30Z" }] });
+    w.operator("o-1", "yes");
+    for (let i = 0; i < 4; i++) await w.poller.tick();
+    assert.equal(w.writes.filter((x) => x.patch?.status === "todo" && !x.refused).length >= 1, true, JSON.stringify(w.writes));
+    assert.equal(labelWrites(w).length, 1);
+  });
   await check("checked-out card: a change by another run of the EM seat before the release stops it", async () => {
     const w = world({ marked: true, checkedOut: true }); w.operator("o-1", "yes");
     w.ctl.activity.unshift({ id: "a-7", action: "issue.updated", createdAt: "2026-06-01T00:00:00Z", actorType: "agent", actorId: "agent-em", runId: "r-other", details: { changes: { description: { from: "a", to: "b" } } } });

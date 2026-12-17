@@ -19,12 +19,12 @@ const MARKER = "<!-- operator-ask kind=grant ref=acme/app#7 key=ask-key-1 -->";
 const DESCRIPTOR = { owner: { agentId: "agent-em" }, action: "Production grant for acme/app#7: the operator answers on this card." };
 // marked: the ask is a marked comment on the origin card (no grant card); markBy 'agent' (the EM) or 'user' (a forged mark).
 function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent", descriptor = DESCRIPTOR, refuseRelease = 0, emHeld = false, markRef = "acme/app#7" } = {}) {
-  const ctl = { failGh: false, refuse: refuseRelease };
+  const ctl = { failGh: false, refuse: refuseRelease, wakes: [], headerless: 0 };
   const origin = { id: "o-1", identifier: "SLA-10", title: "Ship it", status: "blocked", assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByUserId: OPERATOR, blockedBy: blockedOnGrant && !marked ? [{ id: "g-1" }] : [], requestDepth: 0, ...(marked && descriptor ? { unblockDescriptor: descriptor } : {}) };
   const grant = { id: "g-1", identifier: "SLA-11", title: GRANT_TITLE, status: "todo", assigneeUserId: emHeld ? null : OPERATOR, assigneeAgentId: emHeld ? "agent-em" : null, createdAt: "2026-01-02T00:00:00Z",
     description: "Decision needed for SLA-10.\n\n**Decision**\nGrant production for acme/app#7?\n\n**Evidence**\nDev verified.\n\n**Recommendation**\nYes, ship it." };
   const grant2 = { ...grant, id: "g-2", identifier: "SLA-12", title: GRANT_TITLE.replace("#7", "#8"), description: grant.description.replace("#7", "#8") };
-  const comments = { "o-1": [], "g-1": [], "g-2": [] }, writes = [], gh = [];
+  const comments = { "o-1": [], "g-1": [], "g-2": [] }, writes = [], gh = [], runs = [{ id: "r1", agentId: "agent-em", status: "running" }];
   if (marked) comments["o-1"].push({ id: "mark1", body: `Needs a production grant.\n\n${MARKER.replace("acme/app#7", markRef)}`, ...(markBy === "agent" ? { authorAgentId: "agent-em" } : { authorUserId: OPERATOR, authorAgentId: null }), createdAt: "2026-01-02T00:00:00Z" });
   let t = 0; const now = () => new Date(Date.parse("2026-01-03T00:00:00Z") + ++t * 1000).toISOString();
   const ok = (v) => ({ ok: true, text: async () => JSON.stringify(v) });
@@ -37,8 +37,9 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
     if (path.startsWith("/companies/co-1/issues?assigneeAgentId=agent-em&status=blocked")) return ok(marked && origin.status === "blocked" ? [origin] : []);
     if (path.startsWith("/companies/co-1/issues")) return ok(path.includes("production") ? (extraGrant ? [grant, grant2] : [grant]) : []);
     if (path === "/issues/g-1/interactions" || path === "/issues/o-1/interactions") return ok(interactions);
-    if (path === "/issues/o-1/runs") return ok([{ id: "r1", agentId: "agent-em", status: "running" }]);
-    if (path === "/heartbeat-runs/r1") return ok({ contextSnapshot: {} });
+    if (path === "/issues/o-1/runs") return ok(runs);
+    if (path.startsWith("/heartbeat-runs/")) return ok({ contextSnapshot: {} });
+    if (path === "/agents/agent-em/wakeup") { const b = JSON.parse(init.body); ctl.wakes.push(b.reason); runs.push({ id: `r${runs.length + 1}`, agentId: "agent-em", status: "running" }); return ok({}); }
     const m = path.match(/^\/issues\/([^/]+)(\/comments|\/activity|\/runs)?$/);
     if (!m) return { ok: false, status: 404, text: async () => "" };
     const card = [origin, grant, grant2].find((c) => [c.id, c.identifier].includes(m[1]));
@@ -54,7 +55,7 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
       return ok(comments[card.id]);
     }
     if (m[2] === "/activity") return ok([]);
-    if (init.method === "PATCH") { const b = JSON.parse(init.body); if (b.status === "todo" && ctl.refuse > 0) { ctl.refuse--; return { ok: false, status: 409, text: async () => "cross_issue_influence_run_context_required" }; } if (b.status === "todo") b.run = init.headers["x-paperclip-run-id"] ?? null; writes.push({ card: card.id, patch: b }); Object.assign(card, b); if (b.status && b.status !== "blocked") delete card.unblockDescriptor; return ok(card); }
+    if (init.method === "PATCH") { const b = JSON.parse(init.body); if (b.status === "todo" && (!init.headers["x-paperclip-run-id"] || ctl.refuse > 0)) { if (init.headers["x-paperclip-run-id"]) ctl.refuse--; ctl.headerless = (ctl.headerless ?? 0) + (init.headers["x-paperclip-run-id"] ? 0 : 1); return { ok: false, status: 409, text: async () => "cross_issue_influence_run_context_required" }; } if (b.status === "todo") b.run = init.headers["x-paperclip-run-id"] ?? null; writes.push({ card: card.id, patch: b }); Object.assign(card, b); if (b.status && b.status !== "blocked") delete card.unblockDescriptor; return ok(card); }
     return ok(card);
   };
   const ghFake = async (args) => {
@@ -281,6 +282,21 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
     assert.equal(labelWrites(w).length, 1);
     assert.equal(w.writes.filter((x) => x.card === "o-1" && /Recorded your go/.test(x.body ?? "")).length, 1);
   });
+  for (const answer of ["comment", "confirm", "decline"]) {
+    await check(`completion recovery: his ${answer}, first release refused, later polls and a restart: one release under a run, no headerless write`, async () => {
+      const click = (st) => [{ id: "i-9", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, resolvedAt: "2026-01-04T00:00:00Z" }];
+      const w = world({ marked: true, refuseRelease: 1, interactions: answer === "comment" ? [] : click(answer === "confirm" ? "accepted" : "rejected") });
+      if (answer === "comment") w.operator("o-1", "yes");
+      if (answer === "decline") w.operator("o-1", "no");
+      for (let i = 0; i < 4; i++) await w.poller.tick();
+      assert.equal(released(w), true, JSON.stringify(w.writes));
+      assert.equal(w.writes.filter((x) => x.patch?.status === "todo" && x.card === "o-1").length, 1);
+      assert.equal(w.writes.filter((x) => x.patch?.status === "todo").every((x) => x.patch.run), true);
+      assert.equal(w.ctl.headerless > 0, false, "no release was sent without a run");
+      assert.equal(labelWrites(w).length, answer === "decline" ? 0 : 1);
+      assert.equal(w.writes.filter((x) => x.card === "o-1" && /Recorded your (go|decline):/.test(x.body ?? "")).length, 1);
+    });
+  }
   await check("the release names the run that woke the answerer", async () => {
     const { createGrantAnswerer } = require("../lib/grant-answer");
     const calls = [];

@@ -535,10 +535,13 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
     await check(`R2: ${state}, typed yes then his ${st} click (${name}): nothing is released while the click is unacknowledged`, async () => {
       const w = world({ marked: true, checkedOut: state === "checked-out", interactions: [{ id: "i-late", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: st, resolvedByUserId: OPERATOR, ...stamp(shape, "2026-01-03T00:00:30Z") }] });
       w.operator("o-1", "yes");
-      await w.poller.tick();
+      for (let i = 0; i < 4; i++) await w.poller.tick(); // through the owed-release wakes
+      w.restart(); await w.poller.tick();
       const firstTodo = w.writes.findIndex((x) => x.patch?.status === "todo");
       const clickAck = w.writes.findIndex((x) => /<!-- grant-answer:i-late -->/.test(x.body ?? ""));
       assert.ok(firstTodo < 0 || (clickAck >= 0 && clickAck < firstTodo), `released before the click was dealt with: ${JSON.stringify(w.writes)}`);
+      // Nor completed: no done, no model reply, while the click is unacknowledged.
+      if (clickAck < 0) assert.ok(!w.writes.some((x) => x.patch?.status === "done" || /MODEL RAN/.test(x.body ?? "")), `completed over the click: ${JSON.stringify(w.writes)}`);
     });
   }
   for (const word of ["yes", "no"]) for (const state of ["blocked", "checked-out"]) {

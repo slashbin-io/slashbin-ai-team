@@ -18,14 +18,14 @@ const GRANT_TITLE = ["R", "ay"].join("") + " decision for SLA-10: production gra
 const MARKER = "<!-- operator-ask kind=grant ref=acme/app#7 key=ask-key-1 -->";
 const DESCRIPTOR = { owner: { agentId: "agent-em" }, action: "Production grant for acme/app#7: the operator answers on this card." };
 // marked: the ask is a marked comment on the origin card (no grant card); markBy 'agent' (the EM) or 'user' (a forged mark).
-function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent" } = {}) {
-  const ctl = { failGh: false };
-  const origin = { id: "o-1", identifier: "SLA-10", title: "Ship it", status: "blocked", assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByUserId: OPERATOR, blockedBy: blockedOnGrant && !marked ? [{ id: "g-1" }] : [], requestDepth: 0, ...(marked ? { unblockDescriptor: DESCRIPTOR } : {}) };
-  const grant = { id: "g-1", identifier: "SLA-11", title: GRANT_TITLE, status: "todo", assigneeUserId: OPERATOR, assigneeAgentId: null, createdAt: "2026-01-02T00:00:00Z",
+function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, interactions = [], marked = false, markBy = "agent", descriptor = DESCRIPTOR, refuseRelease = 0, emHeld = false, markRef = "acme/app#7" } = {}) {
+  const ctl = { failGh: false, refuse: refuseRelease };
+  const origin = { id: "o-1", identifier: "SLA-10", title: "Ship it", status: "blocked", assigneeAgentId: "agent-em", assigneeUserId: null, labels: [], createdAt: "2026-01-01T00:00:00Z", createdByUserId: OPERATOR, blockedBy: blockedOnGrant && !marked ? [{ id: "g-1" }] : [], requestDepth: 0, ...(marked && descriptor ? { unblockDescriptor: descriptor } : {}) };
+  const grant = { id: "g-1", identifier: "SLA-11", title: GRANT_TITLE, status: "todo", assigneeUserId: emHeld ? null : OPERATOR, assigneeAgentId: emHeld ? "agent-em" : null, createdAt: "2026-01-02T00:00:00Z",
     description: "Decision needed for SLA-10.\n\n**Decision**\nGrant production for acme/app#7?\n\n**Evidence**\nDev verified.\n\n**Recommendation**\nYes, ship it." };
   const grant2 = { ...grant, id: "g-2", identifier: "SLA-12", title: GRANT_TITLE.replace("#7", "#8"), description: grant.description.replace("#7", "#8") };
   const comments = { "o-1": [], "g-1": [], "g-2": [] }, writes = [], gh = [];
-  if (marked) comments["o-1"].push({ id: "mark1", body: `Needs a production grant.\n\n${MARKER}`, ...(markBy === "agent" ? { authorAgentId: "agent-em" } : { authorUserId: OPERATOR, authorAgentId: null }), createdAt: "2026-01-02T00:00:00Z" });
+  if (marked) comments["o-1"].push({ id: "mark1", body: `Needs a production grant.\n\n${MARKER.replace("acme/app#7", markRef)}`, ...(markBy === "agent" ? { authorAgentId: "agent-em" } : { authorUserId: OPERATOR, authorAgentId: null }), createdAt: "2026-01-02T00:00:00Z" });
   let t = 0; const now = () => new Date(Date.parse("2026-01-03T00:00:00Z") + ++t * 1000).toISOString();
   const ok = (v) => ({ ok: true, text: async () => JSON.stringify(v) });
   const fetch = async (url, init = {}) => {
@@ -54,7 +54,7 @@ function world({ blockedOnGrant = true, onGrantAsks = null, extraGrant = false, 
       return ok(comments[card.id]);
     }
     if (m[2] === "/activity") return ok([]);
-    if (init.method === "PATCH") { const b = JSON.parse(init.body); writes.push({ card: card.id, patch: b }); Object.assign(card, b); if (b.status && b.status !== "blocked") delete card.unblockDescriptor; return ok(card); }
+    if (init.method === "PATCH") { const b = JSON.parse(init.body); if (b.status === "todo" && ctl.refuse > 0) { ctl.refuse--; return { ok: false, status: 409, text: async () => "cross_issue_influence_run_context_required" }; } if (b.status === "todo") b.run = init.headers["x-paperclip-run-id"] ?? null; writes.push({ card: card.id, patch: b }); Object.assign(card, b); if (b.status && b.status !== "blocked") delete card.unblockDescriptor; return ok(card); }
     return ok(card);
   };
   const ghFake = async (args) => {
@@ -252,6 +252,62 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
     assert.equal(labelWrites(w).length, 1);
     assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 1);
   });
+  // Grant binding: the active descriptor, the newest ask and the answer name one ref, and the descriptor is the EM's own.
+  for (const [name, opts] of [
+    ["the newest ask names another ref than the descriptor", { markRef: "acme/app#8" }],
+    ["no descriptor", { descriptor: null }],
+    ["a descriptor owned by another agent", { descriptor: { ...DESCRIPTOR, owner: { agentId: "agent-other" } } }],
+    ["a malformed descriptor", { descriptor: { owner: { agentId: "agent-em" }, action: "Hold lift for acme/app#7: x" } }],
+  ]) {
+    for (const answer of ["comment", "confirm", "decline"]) {
+      await check(`grant binding: ${name}, his ${answer}: no grant, no release`, async () => {
+        const w = world({ marked: true, ...opts, interactions: answer === "comment" ? [] : click(answer === "confirm" ? "accepted" : "rejected") });
+        if (answer === "comment") w.operator("o-1", "yes");
+        await w.poller.tick(); await w.poller.tick();
+        assert.equal(labelWrites(w).length, 0, w.gh.join("|"));
+        assert.equal(released(w), false, JSON.stringify(w.writes));
+      });
+    }
+  }
+  await check("release carries the run context and a refused release is retried across passes and after a restart, with no second record or note", async () => {
+    const w = world({ marked: true, refuseRelease: 99 }); w.operator("o-1", "yes");
+    await w.poller.tick();
+    assert.equal(released(w), false);
+    await w.poller.tick(); // still refused: owed
+    assert.equal(released(w), false);
+    w.ctl.refuse = 0;
+    await w.poller.tick(); // accepted
+    assert.equal(released(w), true, JSON.stringify(w.writes));
+    assert.equal(labelWrites(w).length, 1);
+    assert.equal(w.writes.filter((x) => x.card === "o-1" && /Recorded your go/.test(x.body ?? "")).length, 1);
+  });
+  await check("the release names the run that woke the answerer", async () => {
+    const { createGrantAnswerer } = require("../lib/grant-answer");
+    const calls = [];
+    const card = { id: "o-1", identifier: "SLA-10", status: "blocked", assigneeAgentId: "agent-em", createdAt: "2026-01-02T00:00:00Z", marked: "acme/app#7",
+      comments: [{ id: "c1", body: "yes", authorUserId: OPERATOR, authorAgentId: null, createdAt: "2026-01-03T00:00:00Z" }] };
+    const a = createGrantAnswerer({ api: async (m, path, body, run) => { calls.push({ m, path, body, run }); return []; }, gh: async (args) => (args[1] === "view" ? "{}" : ""), operator: OPERATOR, em: "agent-em" });
+    await a.answer(card, { runId: "run-9" });
+    const rel = calls.find((c) => c.m === "PATCH");
+    assert.equal(rel?.run, "run-9", JSON.stringify(calls));
+  });
+  await check("a release refused before a restart is completed by a fresh poller from the card alone", async () => {
+    const w = world({ marked: true, refuseRelease: 99 }); w.operator("o-1", "yes");
+    await w.poller.tick();
+    assert.equal(released(w), false);
+    const w2 = world({ marked: true }); w2.comments["o-1"].push(...w.comments["o-1"].filter((c) => c.id !== "mark1"));
+    await w2.poller.tick();
+    assert.equal(released(w2), true, JSON.stringify(w2.writes));
+    assert.equal(labelWrites(w2).length, 0, "no second record");
+  });
+  for (const answer of ["comment", "confirm"]) {
+    await check(`legacy grant card held by the EM: his ${answer} records the grant`, async () => {
+      const w = world({ emHeld: true, interactions: answer === "confirm" ? [{ id: "i-9", kind: "request_confirmation", idempotencyKey: "grant-confirm:g-1", status: "accepted", resolvedByUserId: OPERATOR, resolvedAt: "2026-01-04T00:00:00Z" }] : [] });
+      if (answer === "comment") w.operator("g-1", "yes");
+      await w.poller.tick();
+      assert.equal(labelWrites(w).length, 1, w.gh.join("|"));
+    });
+  }
   await check("older cards still work: a separate card assigned to him is read as before", async () => {
     const w = world(); w.operator("g-1", "yes");
     await w.poller.tick();

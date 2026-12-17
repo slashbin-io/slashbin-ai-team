@@ -551,6 +551,14 @@ const held = (w) => w.writes.some((x) => /stopped by someone else/.test(x.body))
       assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 0, JSON.stringify(w.writes));
     });
   }
+  await check("S3: a decision read that fails once leaves the release owed, and it is released once the read recovers", async () => {
+    const w = world({ marked: true, checkedOut: true }); w.ctl.failInteractions = true; w.operator("o-1", "yes");
+    for (let i = 0; i < 3; i++) await w.poller.tick();
+    assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 0);
+    w.ctl.failInteractions = false;
+    for (let i = 0; i < 4; i++) await w.poller.tick();
+    assert.equal(w.writes.filter((x) => x.patch?.status === "todo").length, 1, JSON.stringify(w.writes));
+  });
   await check("R1: an older ask's open box does not stop the owed release of his answer to the current ask", async () => {
     const w = world({ marked: true, checkedOut: true, refuseRelease: 1, interactions: [{ id: "i-old", kind: "request_confirmation", idempotencyKey: "grant-confirm:o-1", status: "rejected", resolvedByUserId: OPERATOR, resolvedAt: "2026-01-09T00:00:00Z", createdAt: "2026-01-01T12:00:30Z" }] });
     w.operator("o-1", "yes");

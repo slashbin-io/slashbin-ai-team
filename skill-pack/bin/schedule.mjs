@@ -16,7 +16,7 @@
  * "I'll check back in 20 minutes" had no home here — it had to become a
  * wall-clock cron minute plus a matching `--expires`, and an expiry that landed
  * a tick early deleted the job before it ever fired. A wake job carries the
- * instant itself, fires once, and re-arms only if the run that fires it says so.
+ * instant itself, fires once, and never re-arms: a scheduled check does not book another.
  *
  * Usage:
  *   schedule.mjs list
@@ -63,7 +63,8 @@ function destination() {
 if (!SCHEDULES) die("BOT_SCHEDULES_FILE is not set — this run cannot schedule: it is a board task, or the harness is too old to support scheduling from chat.");
 
 // The list as this run sees it: the harness's view, then this run's own requests not yet applied.
-const REQUESTS = join(dirname(SCHEDULES), "schedule-requests");
+// Each run has a folder of its own (BOT_SCHEDULE_REQUESTS_DIR), so the bot knows who wrote a request.
+const REQUESTS = process.env.BOT_SCHEDULE_REQUESTS_DIR || join(dirname(SCHEDULES), "schedule-requests");
 const pending = () => {
   try {
     return readdirSync(REQUESTS).sort().filter((n) => n.endsWith(".json"))
@@ -80,7 +81,10 @@ const load = () => {
   return jobs;
 };
 // A request, applied by the bot when this reply ends (it holds the only credential for the record).
+// A scheduled job's run (the bot sets BOT_SCHEDULED_RUN=1 for it) books nothing: a check never books another.
+const FROM_JOB = process.env.BOT_SCHEDULED_RUN === "1";
 const submit = (request) => {
+  if (FROM_JOB && request.op === "add") die("This run was started by a scheduled job, and a scheduled job never books another. Nothing was booked — report what you found, or stay silent if nothing changed.");
   mkdirSync(REQUESTS, { recursive: true });
   const name = `${Date.now().toString(36)}-${randomBytes(4).toString("hex")}.json`;
   writeFileSync(join(REQUESTS, name), JSON.stringify(request) + "\n", { flag: "wx" });
@@ -310,7 +314,7 @@ if (cmd === "list") {
   if (!written) die("Filed the wake-up but could not read it back — check that this run can write beside its schedules file.");
   if (clampNote) console.log(clampNote);
   console.log(`Wake-up **${id}** set for ${written.runAt.slice(0, 16).replace("T", " ")} UTC — in ${humanDelay(Date.parse(written.runAt) - Date.now())}.`);
-  console.log(written.attempt > 1 ? `Look ${written.attempt} of at most ${written.maxAttempts}.` : `Fires once. Limit ${written.maxAttempts} looks if it keeps re-arming.`);
+  console.log(written.attempt > 1 ? `Look ${written.attempt} of at most ${written.maxAttempts}.` : "Fires once. A scheduled check never books another.");
   console.log(written.carry
     ? "It continues this conversation if the session is still warm, and falls back to the note if it is not."
     : "It runs on its own, with no conversation around it — the prompt and the note are all it will have.");

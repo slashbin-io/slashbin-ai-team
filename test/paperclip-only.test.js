@@ -12,7 +12,7 @@
 const assert = require("assert");
 const { spawn } = require("child_process");
 const { createServer } = require("http");
-const { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, chmodSync } = require("fs");
+const { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, chmodSync, readdirSync } = require("fs");
 const { join } = require("path");
 const { tmpdir } = require("os");
 
@@ -61,7 +61,8 @@ function waitFor(cond, ms = 15000) {
 }
 
 (async () => {
-  SHARED_RECORD = (await require("./fake-receiver").startReceiver()).env;
+  const SHARED = await require("./fake-receiver").startReceiver();
+  SHARED_RECORD = SHARED.env;
   const dir = mkdtempSync(join(tmpdir(), "paperclip-only-"));
   for (const d of ["cwd", "state", "history", "run"]) mkdirSync(join(dir, d));
   const run = join(dir, "run"); // the bot's working directory: an empty folder, so no dotenv file is loaded
@@ -253,15 +254,6 @@ function waitFor(cond, ms = 15000) {
     assert.ok(!/Discord login failed|Bot online/.test(out), out);
   });
 
-  await check("a run's schedule request is applied to the record by the bot, then its file is deleted", async () => {
-    const reqDir = join(dir, "state", "schedule-requests");
-    mkdirSync(reqDir, { recursive: true });
-    const file = join(reqDir, "booked.json");
-    writeFileSync(file, JSON.stringify({ op: "add", job: { id: "booked", cron: "0 8 * * *", prompt: "p", channel: "123456789012345678" } }));
-    await waitFor(() => (record.jobs(`schedules/${name}`) || []).some((j) => j.id === "booked") && !existsSync(file), 15000);
-    assert.ok(!existsSync(join(dir, "state", "schedules.json")), "a schedules file was written");
-  });
-
   await stop(child);
   server.close();
   await record.close();
@@ -314,6 +306,10 @@ function waitFor(cond, ms = 15000) {
 for (const e of [{ type: "system", subtype: "init", session_id: "s-1" },
   { type: "assistant", message: { content: [{ type: "text", text: "BOARD-ANSWER-4" }] } },
   { type: "result", subtype: "success", is_error: false, result: "BOARD-ANSWER-4", session_id: "s-1" }]) console.log(JSON.stringify(e));
+// A person-run books a follow-up the way schedule.mjs does: a request file in the run's own folder.
+const d = process.env.BOT_SCHEDULE_REQUESTS_DIR;
+if (d) { require("fs").mkdirSync(d, { recursive: true });
+  require("fs").writeFileSync(d + "/booked.json", JSON.stringify({ op: "add", job: { id: "booked", cron: "0 8 * * *", prompt: "p", channel: "123456789012345678" } })); }
 `);
     chmodSync(fake, 0o755);
     const n = "pctest-inferred";
@@ -331,6 +327,13 @@ for (const e of [{ type: "system", subtype: "init", session_id: "s-1" },
     await check("it answers the assigned task on the board", async () => {
       await waitFor(() => answers.length > 0, 20000);
       assert.match(answers[0], /BOARD-ANSWER-4/);
+    });
+
+    await check("a run's schedule request, left in its own run folder, is applied to the record by the bot, then its file is deleted", async () => {
+      await waitFor(() => (SHARED.jobs(`schedules/${n}`) || []).some((j) => j.id === "booked"), 20000);
+      const reqRoot = join(dir, "state", "schedule-requests");
+      await waitFor(() => !existsSync(reqRoot) || readdirSync(reqRoot).every((d) => !existsSync(join(reqRoot, d, "booked.json"))), 5000);
+      assert.ok(!existsSync(join(dir, "state", "schedules.json")), "a schedules file was written");
     });
 
     await check("it reports ready: ready file written, Discord off and the board ready", async () => {

@@ -34,9 +34,9 @@ const silentLog = { info() {}, debug() {}, warn() {}, error() {} };
 
 function run(flag, events, { finalTextOnly } = {}) {
   const handle = new Function(
-    "REPLY_FINAL_TEXT_ONLY", "ATTACH_RE", "isSyntheticMessage",
+    "REPLY_FINAL_TEXT_ONLY", "ATTACH_RE", "isSyntheticMessage", "joinText",
     `${handlerSrc}; return handleStreamEvent;`
-  )(flag, /\.(csv|pdf)$/i, isSyntheticMessage);
+  )(flag, /\.(csv|pdf)$/i, isSyntheticMessage, require("../lib/join-text").joinText);
   let turnText = "";
   const state = {
     getTurnText: () => turnText,
@@ -102,12 +102,12 @@ for (const flag of [true, false]) {
 }
 
 // 4. Flag off (every bot that does not opt in): behaviour is exactly as before —
-//    all text across tool calls is joined into the reply.
+//    all text across tool calls is joined into the reply, one paragraph apart.
 {
   const r = run(false, leaked);
   assert.strictEqual(
     r.turnText,
-    "Grep the file for titles/horizon/state.Alex, there are 11 items in flight."
+    "Grep the file for titles/horizon/state.\n\nAlex, there are 11 items in flight."
   );
 }
 

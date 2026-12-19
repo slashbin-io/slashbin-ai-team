@@ -5,7 +5,8 @@ const scheduleRequests = require("./lib/schedule-requests");
 const { Client, GatewayIntentBits, Partials } = require("discord.js");
 const { spawn } = require("child_process");
 const { WebSocket, WebSocketServer } = require("ws");
-const { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, statSync, appendFileSync, readdirSync, readlinkSync, renameSync, mkdtempSync, rmSync } = require("fs");
+const { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, statSync, appendFileSync, readdirSync, readlinkSync, renameSync, mkdtempSync, rmSync, rmdirSync } = require("fs");
+const { randomBytes } = require("crypto");
 const { startedAfterLock } = require("./lib/pid-lock");
 const { basename, dirname, join, resolve } = require("path");
 const { pipeline } = require("stream/promises");
@@ -19,7 +20,9 @@ const { budgetContext, clampArgs, DEFAULT_CONTEXT_MAX_BYTES } = require("./lib/a
 const { buildRunEnv, resolvePermissionMode, VALID_MODES, attachmentReadRule, summarizerArgs, PRIVATE_MEMORY_ENV, boardAccessKey, boardRunKind, privateMemoryDeny, boardArgs, boardSettings, boardCwdDenied, boardSecretFiles, boardHistoryDenied, resolveBoardPolicy, boardPolicyProblems, boardEngineeringRules, discordCredential, MIN_CREDENTIAL_CHARS, expand: expandPath } = require("./lib/permission-mode");
 const { resolveConfine, confineCommand, confineProblems, readWithin, within: pathWithin, real: realPath } = require("./lib/confine");
 const privateChannels = require("./lib/private-channels");
+const { createReaskDelivery } = require("./lib/commitment-reask");
 const { isNothingToReport } = require("./lib/nothing-to-report");
+const { joinText } = require("./lib/join-text");
 const { withActionableOnly } = require("./lib/actionable-only");
 const { isNonReply, isSyntheticMessage, nonReplyCorrection } = require("./lib/non-reply");
 const { unbackedCommitments, commitmentCorrection } = require("./lib/unbacked-commitment");
@@ -306,7 +309,7 @@ function ownerKeyEnv() {
 // env and a board task's seat — and decides each variable over the result:
 // whether the run has it, and whether its commands can read it (buildRunEnv,
 // docs/run-environment.md). `run` is "session", "parity" or "board".
-function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null, seat = null, memory = memoryFor(memoryScope(channelId)) } = {}) {
+function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null, seat = null, scheduledRun = false, requestsDir = null, memory = memoryFor(memoryScope(channelId)) } = {}) {
   return buildRunEnv({
     env: process.env,
     spec: process.env.BOT_RUN_ENV,
@@ -342,6 +345,11 @@ function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null,
       BOT_SESSIONS_FILE: memory.sessions,
       BOT_SCHEDULES_FILE: memory.schedules,
       BOT_CHANNEL_ID: String(channelId),
+      // A run a scheduled job started: schedule.mjs refuses to book from it (no chains).
+      ...(scheduledRun ? { BOT_SCHEDULED_RUN: "1" } : {}),
+      // Where this run leaves its schedule requests: a folder of its own, so the bot knows
+      // which run wrote each file (ingestScheduleRequests).
+      ...(requestsDir ? { BOT_SCHEDULE_REQUESTS_DIR: requestsDir } : {}),
       // Skills name their scripts under $CLAUDE_PLUGIN_ROOT, which Claude sets
       // for a plugin; Codex has no plugin folder, so the harness sets it.
       ...(CODEX && skillPacks().includes(SKILL_PACK) ? { CLAUDE_PLUGIN_ROOT: SKILL_PACK } : {}),
@@ -1934,11 +1942,12 @@ client?.on("messageCreate", async (msg) => {
     // A promise of progress that names no card, PR or running process is held the
     // same way (lib/unbacked-commitment.js), and re-asked once.
     const held = [];
+    const heldItems = []; // the replies themselves: posted unchanged if the re-ask says they stand
     const enqueue = (item) => {
       if (typeof item === "string" && isNonReply(item)) { skipped = true; return; }
       if (typeof item === "string") {
         const found = unbackedCommitments(item);
-        if (found.length) { held.push(...found); return; }
+        if (found.length) { held.push(...found); heldItems.push(item); return; }
       }
       sendQueue.enqueue(item);
     };
@@ -1950,10 +1959,13 @@ client?.on("messageCreate", async (msg) => {
     if (held.length) {
       reqLog.warn({ held }, "Run promised progress with no card, PR or process named — holding and re-asking once");
       // The re-ask posts unfiltered: a still-flagged answer is logged, never looped on.
-      responseText = await runClaude(commitmentCorrection(held), msg.channel.id, reqLog, (item) => {
-        if (typeof item === "string" && unbackedCommitments(item).length) reqLog.warn("Re-asked reply still carries an unbacked promise — posting");
-        sendQueue.enqueue(item);
-      }, {}, channelName, null);
+      // "Nothing to report" (lib/nothing-to-report.js) means the held answer stands: it is
+      // posted as it was and the sentinel is not. Anything else is a correction, posted as
+      // its own message in place of the held answer.
+      const delivery = createReaskDelivery({ enqueue: sendQueue.enqueue, heldItems, log: reqLog });
+      // finalTextOnly whatever REPLY_FINAL_TEXT_ONLY says: the re-ask's working notes are never an answer.
+      const reasked = await runClaude(commitmentCorrection(held), msg.channel.id, reqLog, delivery.onItem, {}, channelName, null, { finalTextOnly: true });
+      responseText = delivery.settle(reasked, responseText);
     }
     clearInterval(typing);
     await sendQueue.flush();
@@ -2386,9 +2398,27 @@ function isSafeToRetryFresh(err) {
  * A scheduled job is a task, not a conversation — it has nothing to carry
  * forward. Each fire gets a clean session and leaves no trace in the channel's.
  */
+// Who started each run, by the folder it leaves schedule requests in. A request is read only from
+// the folder of a run this bot started, so which run wrote it is known by construction, not by
+// a stamp the run could omit or by timing: a scheduled job's run may not book another job
+// (lib/schedule-requests.js bookedByJob).
+const runOrigins = new Map(); // runId -> "job" | "person"
 async function runClaude(...args) {
+  const runId = randomBytes(8).toString("hex");
+  const origin = args[7]?.scheduledRun === true ? "job" : "person";
+  runOrigins.set(runId, origin);
+  args[7] = { ...(args[7] || {}), runId };
   try { return await runClaudeRun(...args); }
-  finally { await ingestScheduleRequests().catch((e) => log.warn(`Schedule requests not applied: ${e.message}`)); }
+  finally {
+    await ingestScheduleRequests().catch((e) => log.warn(`Schedule requests not applied: ${e.message}`));
+    // Forget the run once its folder is gone or was never made; a folder still holding a request stays known.
+    let waiting = false;
+    for (const scope of scheduleScopes()) {
+      const view = PRIVATE_CHANNELS ? privateChannels.channelPaths(STATE_DIR, scope).schedulesView : SCHEDULES_VIEW;
+      try { rmdirSync(join(scheduleRequests.requestsDirFor(view), runId)); } catch (e) { if (e.code !== "ENOENT") waiting = true; }
+    }
+    if (!waiting) runOrigins.delete(runId);
+  }
 }
 async function runClaudeRun(prompt, channelId, reqLog, sendMessage, attachments = {}, channelName = "unknown", progress = null, opts = {}) {
   try { opts = { ...opts, jobRows: await jobRuns.listRuns({ limit: 500 }) }; }
@@ -2503,7 +2533,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       "--- Speaking unprompted ---",
       "A turn that carries a person's message always owes them an answer — even when a background-task notification arrives in the same turn and says no human input was received. That line covers the notification, never the person. \"No response requested\" is never a reply to a person.",
       "A scheduled or background wake-up does NOT owe a reply. When a check finds nothing, send nothing at all — not a status line, not a heartbeat, not a parenthetical explaining the silence. A sentence whose only content is that there is nothing to say IS the noise. Send a message only on a real event: an answer to something asked, a result, a change in state, or a failure.",
-      "Never promise to check back with a sleep or a timer — those die with the session. Book the follow-up with the scheduler in the SAME reply that promises it, and say the concrete fire time.",
+      "A sleep or a timer dies with the session, so never promise one. Do not poll: when you promise to report a change in status, name the step that will cause the change and who owns it (a PR, a card, a deploy, a person) rather than booking checks to watch for it; the change is reported by that step or by whoever owns it, not by you looking again. Book a follow-up with the scheduler only when a person asks for one, or when one concrete later action is due at a known time, and book it in the SAME reply that promises it, with the concrete fire time. One follow-up, never a series. A scheduled check never books another: if you were woken by one, report or stay silent, and book nothing.",
       "--- End speaking unprompted ---",
       // The operator's shared handoff contract, when this bot's own tools carry
       // it (HANDOFF_CONTRACT=tool:…). A reader setting applies to board tasks
@@ -2583,7 +2613,8 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
     try { privateChannels.writeOwn(memory.schedules, JSON.stringify(scheduleJobsFor(memScope), null, 2) + "\n"); }
     catch (e) { log.warn(`schedules view not written: ${e.message}`); }
     const built = runEnvFor(!opts.noBufferContext ? "session" : (narrowBoard ? "board" : "parity"), {
-      channelId, runOutbox, tmpDir: boardTmp, memory,
+      channelId, runOutbox, tmpDir: boardTmp, memory, scheduledRun: opts.scheduledRun === true,
+      requestsDir: opts.runId ? join(scheduleRequests.requestsDirFor(memory.schedules), opts.runId) : null,
       seat: seatRun?.runId ? { value: process.env[seatRun.keyEnv], runId: seatRun.runId } : null,
     });
     if (built.problems.length) {
@@ -2949,7 +2980,7 @@ function handleStreamEvent(event, reqLog, sendMessage, state) {
             // A Codex agent_message is a whole message: under final-text-only the
             // latest one replaces earlier commentary, even with no tool call between.
             if ((REPLY_FINAL_TEXT_ONLY || state.finalTextOnly) && event.message.whole_item) state.setTurnText(block.text.replace(/^\n+/, ""));
-            else state.setTurnText(state.getTurnText() + block.text);
+            else state.setTurnText(joinText(state.getTurnText(), block.text));
           } else if (block.type === "tool_use") {
             // Don't flush text on tool calls — wait until Claude is fully done.
             // Flushing here causes "multiple responses" where users see a preamble
@@ -3269,19 +3300,36 @@ async function ingestScheduleRequests() {
     if (!scheduleStore.isLoaded(scope)) continue;
     const view = PRIVATE_CHANNELS ? privateChannels.channelPaths(STATE_DIR, scope).schedulesView : SCHEDULES_VIEW;
     const reqDir = scheduleRequests.requestsDirFor(view);
-    const { requests, refused, dirId } = scheduleRequests.readRequests(reqDir);
+    // A request is read only from the folder of a run this bot started; a file anywhere else
+    // (loose in the folder, or in a folder no known run owns) has no known writer and is refused.
+    const requests = [], refused = [];
+    let entries = [];
+    try { entries = readdirSync(reqDir, { withFileTypes: true }); } catch { /* no requests yet */ }
+    for (const e of entries) {
+      const file = join(reqDir, e.name);
+      const origin = e.isDirectory() ? runOrigins.get(e.name) : undefined;
+      if (!origin) { refused.push({ file, problem: "no known run wrote it" }); continue; }
+      const sub = scheduleRequests.readRequests(file);
+      refused.push(...sub.refused);
+      for (const r of sub.requests) requests.push({ ...r, dir: file, dirId: sub.dirId, origin });
+    }
     for (const d of refused) {
       if (refusedRequestsLogged.has(d.file)) continue;
       refusedRequestsLogged.add(d.file);
       log.warn(d, "Schedule request ignored");
     }
-    for (const { file, name, request } of requests) {
+    for (const { file, name, request, dir, dirId, origin } of requests) {
       if (appliedScheduleRequests.has(file)) continue;
+      if (scheduleRequests.bookedByJob(request, origin)) {
+        log.warn({ scope, id: request.job?.id, channel: request.job?.channel }, "Schedule request refused: a scheduled job's run may not book another job");
+        appliedScheduleRequests.set(file, { scope, dir, name, dirId }); // refused for good: its file goes with the rest
+        continue;
+      }
       if (request.op === "add") {
         const job = request.job;
         if (PRIVATE_CHANNELS && scheduleScopeOf(job.channel) !== scope) {
           log.warn({ scope, id: job.id }, "Schedule request ignored: it names a channel outside this scope");
-          appliedScheduleRequests.set(file, { scope, dir: reqDir, name, dirId }); // refused for good: its file goes with the rest
+          appliedScheduleRequests.set(file, { scope, dir, name, dirId });
           continue;
         }
         changeSchedules(scope, (jobs) => (jobs.some((j) => sameJob(j, job)) ? jobs : [...jobs, job]));
@@ -3289,7 +3337,7 @@ async function ingestScheduleRequests() {
         // Only a job of this scope is the run's to remove: a foreign row sharing the id stays.
         changeSchedules(scope, (jobs) => scheduleRequests.withoutOwn(jobs, request.id, (j) => !PRIVATE_CHANNELS || scheduleScopeOf(j.channel) === scope));
       }
-      appliedScheduleRequests.set(file, { scope, dir: reqDir, name, dirId });
+      appliedScheduleRequests.set(file, { scope, dir, name, dirId });
     }
     if (await scheduleStore.flush(scope)) {
       for (const [file, a] of [...appliedScheduleRequests]) {
@@ -3646,7 +3694,7 @@ async function runWakeJob(job, sLog, explicitRelease = null, { detach = false } 
       channel.name || job.channel, null,
       // Carrying resumes this channel's conversation; not carrying is the same
       // isolated run a cron job gets.
-      { ephemeral: !carried },
+      { ephemeral: !carried, scheduledRun: true },
     );
     const durationMs = Date.now() - startTime.getTime();
     sLog.info({ id: job.id, durationMs }, "Wake job completed");
@@ -3732,7 +3780,7 @@ async function runScheduledJobs() {
         const channelName = channel.name || job.channel;
         // A scheduled post is final text only (interim lines are working notes) and
         // actionable only: see lib/actionable-only.js.
-        await runClaude(withActionableOnly(job.prompt), job.channel, jobLog, sendToChannel, {}, channelName, null, { ephemeral: true, finalTextOnly: true });
+        await runClaude(withActionableOnly(job.prompt), job.channel, jobLog, sendToChannel, {}, channelName, null, { ephemeral: true, finalTextOnly: true, scheduledRun: true });
         const durationMs = Date.now() - startTime.getTime();
         sLog.info({ id: job.id, durationMs }, "Scheduled job completed successfully");
         recordJobExecution(job, startTime, durationMs, true);

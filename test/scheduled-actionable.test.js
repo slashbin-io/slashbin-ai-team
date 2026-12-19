@@ -15,7 +15,7 @@ const SRC = readFileSync(join(__dirname, "..", "bot.js"), "utf8");
 const start = SRC.indexOf("function handleStreamEvent(");
 let i = SRC.indexOf("{", SRC.indexOf(")", start)), depth = 0;
 for (; i < SRC.length; i++) { if (SRC[i] === "{") depth++; else if (SRC[i] === "}" && --depth === 0) break; }
-const handle = new Function("REPLY_FINAL_TEXT_ONLY", "ATTACH_RE", "isSyntheticMessage", `${SRC.slice(start, i + 1)}; return handleStreamEvent;`)(false, /\.(csv|pdf)$/i, require("../lib/non-reply").isSyntheticMessage);
+const handle = new Function("REPLY_FINAL_TEXT_ONLY", "ATTACH_RE", "isSyntheticMessage", "joinText", `${SRC.slice(start, i + 1)}; return handleStreamEvent;`)(false, /\.(csv|pdf)$/i, require("../lib/non-reply").isSyntheticMessage, require("../lib/join-text").joinText);
 const silent = { info() {}, debug() {}, warn() {}, error() {} };
 
 function runCodex(codexEvents, finalTextOnly) {

@@ -5,7 +5,8 @@ const scheduleRequests = require("./lib/schedule-requests");
 const { Client, GatewayIntentBits, Partials } = require("discord.js");
 const { spawn } = require("child_process");
 const { WebSocket, WebSocketServer } = require("ws");
-const { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, statSync, appendFileSync, readdirSync, readlinkSync, renameSync, mkdtempSync, rmSync } = require("fs");
+const { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, statSync, appendFileSync, readdirSync, readlinkSync, renameSync, mkdtempSync, rmSync, rmdirSync } = require("fs");
+const { randomBytes } = require("crypto");
 const { startedAfterLock } = require("./lib/pid-lock");
 const { basename, dirname, join, resolve } = require("path");
 const { pipeline } = require("stream/promises");
@@ -307,7 +308,7 @@ function ownerKeyEnv() {
 // env and a board task's seat — and decides each variable over the result:
 // whether the run has it, and whether its commands can read it (buildRunEnv,
 // docs/run-environment.md). `run` is "session", "parity" or "board".
-function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null, seat = null, scheduledRun = false, memory = memoryFor(memoryScope(channelId)) } = {}) {
+function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null, seat = null, scheduledRun = false, requestsDir = null, memory = memoryFor(memoryScope(channelId)) } = {}) {
   return buildRunEnv({
     env: process.env,
     spec: process.env.BOT_RUN_ENV,
@@ -345,6 +346,9 @@ function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null,
       BOT_CHANNEL_ID: String(channelId),
       // A run a scheduled job started: schedule.mjs refuses to book from it (no chains).
       ...(scheduledRun ? { BOT_SCHEDULED_RUN: "1" } : {}),
+      // Where this run leaves its schedule requests: a folder of its own, so the bot knows
+      // which run wrote each file (ingestScheduleRequests).
+      ...(requestsDir ? { BOT_SCHEDULE_REQUESTS_DIR: requestsDir } : {}),
       // Skills name their scripts under $CLAUDE_PLUGIN_ROOT, which Claude sets
       // for a plugin; Codex has no plugin folder, so the harness sets it.
       ...(CODEX && skillPacks().includes(SKILL_PACK) ? { CLAUDE_PLUGIN_ROOT: SKILL_PACK } : {}),
@@ -2401,17 +2405,26 @@ function isSafeToRetryFresh(err) {
  * A scheduled job is a task, not a conversation — it has nothing to carry
  * forward. Each fire gets a clean session and leaves no trace in the channel's.
  */
-// Runs in flight, split by what started them. A scheduled job's run may not book a job
-// (lib/schedule-requests.js bookedByJob): schedule.mjs refuses it and stamps the request, and
-// when only job runs are in flight, whatever add lands as that run ends is the job run's.
-const inFlightRuns = { job: 0, other: 0 };
+// Who started each run, by the folder it leaves schedule requests in. A request is read only from
+// the folder of a run this bot started, so which run wrote it is known by construction, not by
+// a stamp the run could omit or by timing: a scheduled job's run may not book another job
+// (lib/schedule-requests.js bookedByJob).
+const runOrigins = new Map(); // runId -> "job" | "person"
 async function runClaude(...args) {
-  const asJob = args[7]?.scheduledRun === true;
-  inFlightRuns[asJob ? "job" : "other"]++;
+  const runId = randomBytes(8).toString("hex");
+  const origin = args[7]?.scheduledRun === true ? "job" : "person";
+  runOrigins.set(runId, origin);
+  args[7] = { ...(args[7] || {}), runId };
   try { return await runClaudeRun(...args); }
   finally {
-    inFlightRuns[asJob ? "job" : "other"]--;
-    await ingestScheduleRequests({ ranAsJob: asJob && inFlightRuns.other === 0 }).catch((e) => log.warn(`Schedule requests not applied: ${e.message}`));
+    await ingestScheduleRequests().catch((e) => log.warn(`Schedule requests not applied: ${e.message}`));
+    // Forget the run once its folder is gone or was never made; a folder still holding a request stays known.
+    let waiting = false;
+    for (const scope of scheduleScopes()) {
+      const view = PRIVATE_CHANNELS ? privateChannels.channelPaths(STATE_DIR, scope).schedulesView : SCHEDULES_VIEW;
+      try { rmdirSync(join(scheduleRequests.requestsDirFor(view), runId)); } catch (e) { if (e.code !== "ENOENT") waiting = true; }
+    }
+    if (!waiting) runOrigins.delete(runId);
   }
 }
 async function runClaudeRun(prompt, channelId, reqLog, sendMessage, attachments = {}, channelName = "unknown", progress = null, opts = {}) {
@@ -2608,6 +2621,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
     catch (e) { log.warn(`schedules view not written: ${e.message}`); }
     const built = runEnvFor(!opts.noBufferContext ? "session" : (narrowBoard ? "board" : "parity"), {
       channelId, runOutbox, tmpDir: boardTmp, memory, scheduledRun: opts.scheduledRun === true,
+      requestsDir: opts.runId ? join(scheduleRequests.requestsDirFor(memory.schedules), opts.runId) : null,
       seat: seatRun?.runId ? { value: process.env[seatRun.keyEnv], runId: seatRun.runId } : null,
     });
     if (built.problems.length) {
@@ -3287,30 +3301,42 @@ function changeSchedules(scope, op) {
  */
 const appliedScheduleRequests = new Map(); // file -> { scope, dir, name, dirId }
 const refusedRequestsLogged = new Set();
-async function ingestScheduleRequests({ ranAsJob = false } = {}) {
+async function ingestScheduleRequests() {
   await ensureSchedulesLoaded();
   for (const scope of scheduleScopes()) {
     if (!scheduleStore.isLoaded(scope)) continue;
     const view = PRIVATE_CHANNELS ? privateChannels.channelPaths(STATE_DIR, scope).schedulesView : SCHEDULES_VIEW;
     const reqDir = scheduleRequests.requestsDirFor(view);
-    const { requests, refused, dirId } = scheduleRequests.readRequests(reqDir);
+    // A request is read only from the folder of a run this bot started; a file anywhere else
+    // (loose in the folder, or in a folder no known run owns) has no known writer and is refused.
+    const requests = [], refused = [];
+    let entries = [];
+    try { entries = readdirSync(reqDir, { withFileTypes: true }); } catch { /* no requests yet */ }
+    for (const e of entries) {
+      const file = join(reqDir, e.name);
+      const origin = e.isDirectory() ? runOrigins.get(e.name) : undefined;
+      if (!origin) { refused.push({ file, problem: "no known run wrote it" }); continue; }
+      const sub = scheduleRequests.readRequests(file);
+      refused.push(...sub.refused);
+      for (const r of sub.requests) requests.push({ ...r, dir: file, dirId: sub.dirId, origin });
+    }
     for (const d of refused) {
       if (refusedRequestsLogged.has(d.file)) continue;
       refusedRequestsLogged.add(d.file);
       log.warn(d, "Schedule request ignored");
     }
-    for (const { file, name, request } of requests) {
+    for (const { file, name, request, dir, dirId, origin } of requests) {
       if (appliedScheduleRequests.has(file)) continue;
-      if (scheduleRequests.bookedByJob(request, ranAsJob)) {
+      if (scheduleRequests.bookedByJob(request, origin)) {
         log.warn({ scope, id: request.job?.id, channel: request.job?.channel }, "Schedule request refused: a scheduled job's run may not book another job");
-        appliedScheduleRequests.set(file, { scope, dir: reqDir, name, dirId }); // refused for good: its file goes with the rest
+        appliedScheduleRequests.set(file, { scope, dir, name, dirId }); // refused for good: its file goes with the rest
         continue;
       }
       if (request.op === "add") {
         const job = request.job;
         if (PRIVATE_CHANNELS && scheduleScopeOf(job.channel) !== scope) {
           log.warn({ scope, id: job.id }, "Schedule request ignored: it names a channel outside this scope");
-          appliedScheduleRequests.set(file, { scope, dir: reqDir, name, dirId }); // refused for good: its file goes with the rest
+          appliedScheduleRequests.set(file, { scope, dir, name, dirId });
           continue;
         }
         changeSchedules(scope, (jobs) => (jobs.some((j) => sameJob(j, job)) ? jobs : [...jobs, job]));
@@ -3318,7 +3344,7 @@ async function ingestScheduleRequests({ ranAsJob = false } = {}) {
         // Only a job of this scope is the run's to remove: a foreign row sharing the id stays.
         changeSchedules(scope, (jobs) => scheduleRequests.withoutOwn(jobs, request.id, (j) => !PRIVATE_CHANNELS || scheduleScopeOf(j.channel) === scope));
       }
-      appliedScheduleRequests.set(file, { scope, dir: reqDir, name, dirId });
+      appliedScheduleRequests.set(file, { scope, dir, name, dirId });
     }
     if (await scheduleStore.flush(scope)) {
       for (const [file, a] of [...appliedScheduleRequests]) {

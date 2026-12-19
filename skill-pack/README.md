@@ -27,6 +27,7 @@ The harness publishes its **resolved** paths into the environment of every run:
 | `BOT_SESSIONS_FILE` | per-channel session map |
 | `BOT_SCHEDULES_FILE` | the jobs as the bot lays them out for this run (read-only view); `schedule.mjs` books by leaving a request beside it, and the bot applies it when the reply ends |
 | `BOT_CHANNEL_ID` | the channel this run is answering in |
+| `BOT_SCHEDULE_REQUESTS_DIR` | this run's own folder for schedule requests; the bot knows who wrote what by which folder it is in |
 | `BOT_SCHEDULED_RUN` | `1` when a scheduled job started this run; `schedule.mjs` then books nothing (a check never books another) |
 
 **Read those. Never name a file.** This pack exists because the per-repo copies of

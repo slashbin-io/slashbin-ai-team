@@ -63,7 +63,8 @@ function destination() {
 if (!SCHEDULES) die("BOT_SCHEDULES_FILE is not set — this run cannot schedule: it is a board task, or the harness is too old to support scheduling from chat.");
 
 // The list as this run sees it: the harness's view, then this run's own requests not yet applied.
-const REQUESTS = join(dirname(SCHEDULES), "schedule-requests");
+// Each run has a folder of its own (BOT_SCHEDULE_REQUESTS_DIR), so the bot knows who wrote a request.
+const REQUESTS = process.env.BOT_SCHEDULE_REQUESTS_DIR || join(dirname(SCHEDULES), "schedule-requests");
 const pending = () => {
   try {
     return readdirSync(REQUESTS).sort().filter((n) => n.endsWith(".json"))

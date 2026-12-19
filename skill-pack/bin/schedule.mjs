@@ -16,7 +16,7 @@
  * "I'll check back in 20 minutes" had no home here — it had to become a
  * wall-clock cron minute plus a matching `--expires`, and an expiry that landed
  * a tick early deleted the job before it ever fired. A wake job carries the
- * instant itself, fires once, and re-arms only if the run that fires it says so.
+ * instant itself, fires once, and never re-arms: a scheduled check does not book another.
  *
  * Usage:
  *   schedule.mjs list
@@ -314,7 +314,7 @@ if (cmd === "list") {
   if (!written) die("Filed the wake-up but could not read it back — check that this run can write beside its schedules file.");
   if (clampNote) console.log(clampNote);
   console.log(`Wake-up **${id}** set for ${written.runAt.slice(0, 16).replace("T", " ")} UTC — in ${humanDelay(Date.parse(written.runAt) - Date.now())}.`);
-  console.log(written.attempt > 1 ? `Look ${written.attempt} of at most ${written.maxAttempts}.` : `Fires once. Limit ${written.maxAttempts} looks if it keeps re-arming.`);
+  console.log(written.attempt > 1 ? `Look ${written.attempt} of at most ${written.maxAttempts}.` : "Fires once. A scheduled check never books another.");
   console.log(written.carry
     ? "It continues this conversation if the session is still warm, and falls back to the note if it is not."
     : "It runs on its own, with no conversation around it — the prompt and the note are all it will have.");

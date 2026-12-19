@@ -20,6 +20,7 @@ const { budgetContext, clampArgs, DEFAULT_CONTEXT_MAX_BYTES } = require("./lib/a
 const { buildRunEnv, resolvePermissionMode, VALID_MODES, attachmentReadRule, summarizerArgs, PRIVATE_MEMORY_ENV, boardAccessKey, boardRunKind, privateMemoryDeny, boardArgs, boardSettings, boardCwdDenied, boardSecretFiles, boardHistoryDenied, resolveBoardPolicy, boardPolicyProblems, boardEngineeringRules, discordCredential, MIN_CREDENTIAL_CHARS, expand: expandPath } = require("./lib/permission-mode");
 const { resolveConfine, confineCommand, confineProblems, readWithin, within: pathWithin, real: realPath } = require("./lib/confine");
 const privateChannels = require("./lib/private-channels");
+const { createReaskDelivery } = require("./lib/commitment-reask");
 const { isNothingToReport } = require("./lib/nothing-to-report");
 const { joinText } = require("./lib/join-text");
 const { withActionableOnly } = require("./lib/actionable-only");
@@ -1961,18 +1962,10 @@ client?.on("messageCreate", async (msg) => {
       // "Nothing to report" (lib/nothing-to-report.js) means the held answer stands: it is
       // posted as it was and the sentinel is not. Anything else is a correction, posted as
       // its own message in place of the held answer.
-      let corrected = false;
-      const reasked = await runClaude(commitmentCorrection(held), msg.channel.id, reqLog, (item) => {
-        if (typeof item === "string" && isNothingToReport(item)) return;
-        if (typeof item === "string" && unbackedCommitments(item).length) reqLog.warn("Re-asked reply still carries an unbacked promise — posting");
-        corrected = true;
-        sendQueue.enqueue(item);
-      }, {}, channelName, null);
-      if (corrected) responseText = reasked;
-      else {
-        reqLog.info("Re-ask found the held answer stands — posting it unchanged");
-        for (const item of heldItems) sendQueue.enqueue(item);
-      }
+      const delivery = createReaskDelivery({ enqueue: sendQueue.enqueue, heldItems, log: reqLog });
+      // finalTextOnly whatever REPLY_FINAL_TEXT_ONLY says: the re-ask's working notes are never an answer.
+      const reasked = await runClaude(commitmentCorrection(held), msg.channel.id, reqLog, delivery.onItem, {}, channelName, null, { finalTextOnly: true });
+      responseText = delivery.settle(reasked, responseText);
     }
     clearInterval(typing);
     await sendQueue.flush();

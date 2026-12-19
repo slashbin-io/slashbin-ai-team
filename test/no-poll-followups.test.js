@@ -87,8 +87,10 @@ check("the sentinel is the nothing-to-report convention", () => {
   assert.ok(commitmentCorrection(["x"]).includes("exactly: nothing to report"));
 });
 check("bot.js posts the held answer when it stands and suppresses the sentinel", () => {
-  assert.ok(/isNothingToReport\(item\)\) return;/.test(bot));
-  assert.ok(/for \(const item of heldItems\) sendQueue\.enqueue\(item\)/.test(bot));
+  const lib = require("fs").readFileSync(require("path").join(__dirname, "..", "lib", "commitment-reask.js"), "utf8");
+  assert.ok(/isNothingToReport\(item\)\) return;/.test(lib));
+  assert.ok(/for \(const item of heldItems\) enqueue\(item\)/.test(lib));
+  assert.ok(/createReaskDelivery\(/.test(bot));
 });
 check("separate text blocks are separated", () => {
   assert.strictEqual(joinText("It is 21.8.", "Correction: x"), "It is 21.8.\n\nCorrection: x");

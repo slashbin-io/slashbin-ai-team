@@ -122,9 +122,9 @@ check("the run is told which of the two woke it", () => {
   assert.match(timedOut, /assume NOTHING/);
 });
 
-check("a re-armed look keeps waiting for the same signal", () => {
-  assert.match(buildWakePrompt(JOB, { carried: false }), /--wait-for dev-deploy-done/,
-    "a watch that drops its signal on the second look silently falls back to polling");
+check("a signal look is not handed a command to re-arm itself", () => {
+  assert.doesNotMatch(buildWakePrompt(JOB, { carried: false }), /--wait-for/,
+    "a scheduled check never books another, so its prompt carries no scheduling command");
 });
 
 console.log("\nThe timeout is not optional");

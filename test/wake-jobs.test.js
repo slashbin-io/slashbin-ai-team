@@ -197,20 +197,19 @@ check("it tells the run to say nothing when nothing changed", () => {
   assert.match(buildWakePrompt(JOB, { carried: true }), /produce NO output at all/);
 });
 
-check("it contains the command that schedules the NEXT look", () => {
-  // A watch that cannot see how to re-arm simply stops, and nobody finds out
-  // until they ask why it went quiet.
+check("it does not hand the run a command to schedule the NEXT look", () => {
+  // A scheduled check never books another; the owner of the step reports the change.
   const p = buildWakePrompt(JOB, { carried: true });
-  assert.match(p, /bin\/schedule\.mjs" wake --in/);
-  assert.match(p, /--attempt 3/, "the re-arm must advance the attempt count, or the cap never bites");
-  assert.ok(p.includes("--chain-started 2026-08-30T15:00:00.000Z"), "the chain start must survive a re-arm");
-  assert.match(p, /--carry/, "a carried watch must offer to stay carried");
+  assert.ok(!/schedule\.mjs/.test(p), "the wake prompt still carries a scheduling command");
+  assert.ok(!/YOURSELF|--attempt|--chain-started/.test(p));
+  assert.match(p, /never books another/);
+  assert.match(p, /which step will cause the change and who owns it/);
 });
 
 check("it says the job is already gone, and that stopping is doing nothing", () => {
   const p = buildWakePrompt(JOB, { carried: true });
   assert.match(p, /already been removed/);
-  assert.match(p, /do not schedule another one/);
+  assert.match(p, /do not schedule a next look/);
 });
 
 check("a deadline is stated to the run that has to meet it", () => {

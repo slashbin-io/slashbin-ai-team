@@ -1,0 +1,87 @@
+// No chains, no polling prompt, no re-ask leak. Plain assertions, no framework.
+const assert = require("assert");
+const { execFileSync } = require("child_process");
+const { mkdtempSync, readdirSync, readFileSync } = require("fs");
+const { join } = require("path");
+const { tmpdir } = require("os");
+const { bookedByJob, parseRequest } = require("../lib/schedule-requests");
+const { joinText } = require("../lib/join-text");
+const { commitmentCorrection } = require("../lib/unbacked-commitment");
+const { isNothingToReport } = require("../lib/nothing-to-report");
+
+const bot = readFileSync(join(__dirname, "..", "bot.js"), "utf8");
+const CLI = join(__dirname, "..", "skill-pack", "bin", "schedule.mjs");
+let failures = 0;
+function check(name, fn) {
+  try { fn(); console.log(`  ok   ${name}`); } catch (e) { failures++; console.log(`  FAIL ${name}\n       ${e.message}`); }
+}
+function cli(file, args, env) {
+  try {
+    return { ok: true, out: execFileSync("node", [CLI, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, BOT_SCHEDULES_FILE: file, BOT_CHANNEL_ID: "999", BOT_TIMEZONE: "UTC", ...env } }) };
+  } catch (e) { return { ok: false, out: `${e.stdout || ""}${e.stderr || ""}` }; }
+}
+const requestCount = (file) => { try { return readdirSync(join(file, "..", "schedule-requests")).length; } catch { return 0; } };
+
+console.log("\nA scheduled job's run books nothing");
+check("a job run's wake is refused and leaves no request", () => {
+  const f = join(mkdtempSync(join(tmpdir(), "np-")), "schedules.json");
+  const r = cli(f, ["wake", "--in", "20m", "--prompt", "look again"], { BOT_SCHEDULED_RUN: "1" });
+  assert.strictEqual(r.ok, false);
+  assert.match(r.out, /never books another/);
+  assert.strictEqual(requestCount(f), 0);
+});
+check("a job run's cron add is refused", () => {
+  const f = join(mkdtempSync(join(tmpdir(), "np-")), "schedules.json");
+  const r = cli(f, ["add", "--cron", "0 7 * * 1", "--prompt", "x", "--by", "t"], { BOT_SCHEDULED_RUN: "1" });
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(requestCount(f), 0);
+});
+check("a person-triggered run still books a one-off", () => {
+  const f = join(mkdtempSync(join(tmpdir(), "np-")), "schedules.json");
+  const r = cli(f, ["wake", "--in", "20m", "--prompt", "look"], {});
+  assert.strictEqual(r.ok, true, r.out);
+  assert.strictEqual(requestCount(f), 1);
+});
+check("the bot refuses a stamped add, and one that ended a job run; removes pass", () => {
+  const job = { id: "a", prompt: "p", runAt: "2026-12-20T00:00:00Z", channel: "1" };
+  const stamped = parseRequest(JSON.stringify({ op: "add", job, fromJob: true })).request;
+  assert.strictEqual(bookedByJob(stamped), true);
+  const plain = parseRequest(JSON.stringify({ op: "add", job })).request;
+  assert.strictEqual(bookedByJob(plain), false);
+  assert.strictEqual(bookedByJob(plain, true), true);
+  assert.strictEqual(bookedByJob({ op: "remove", id: "a" }, true), false);
+});
+check("bot.js marks job runs and refuses with a warning", () => {
+  assert.ok(/scheduledRun: true/.test(bot.slice(bot.indexOf("Firing wake job"))));
+  assert.strictEqual((bot.match(/scheduledRun: true/g) || []).length, 2, "cron and wake both mark their run");
+  assert.ok(/BOT_SCHEDULED_RUN/.test(bot));
+  assert.ok(/log\.warn\([^;]*a scheduled job's run may not book another job/.test(bot));
+});
+
+console.log("\nThe prompt names the cause, not a watch");
+check("promise rule rewritten", () => {
+  assert.ok(!bot.includes("Book the follow-up with the scheduler in the SAME reply that promises it, and say the concrete fire time.\","));
+  assert.ok(/name the step that will cause the change and who owns it/.test(bot));
+  assert.ok(/A scheduled check never books another/.test(bot));
+  assert.ok(/dies with the session/.test(bot));
+});
+
+console.log("\nThe re-ask does not leak");
+check("the sentinel is the nothing-to-report convention", () => {
+  assert.ok(isNothingToReport("nothing to report"));
+  assert.ok(commitmentCorrection(["x"]).includes("exactly: nothing to report"));
+});
+check("bot.js posts the held answer when it stands and suppresses the sentinel", () => {
+  assert.ok(/isNothingToReport\(item\)\) return;/.test(bot));
+  assert.ok(/for \(const item of heldItems\) sendQueue\.enqueue\(item\)/.test(bot));
+});
+check("separate text blocks are separated", () => {
+  assert.strictEqual(joinText("It is 21.8.", "Correction: x"), "It is 21.8.\n\nCorrection: x");
+  assert.strictEqual(joinText("a\n", "b"), "a\nb");
+  assert.strictEqual(joinText("", "b"), "b");
+  assert.strictEqual(joinText("a", ""), "a");
+  assert.ok(/joinText\(state\.getTurnText\(\), block\.text\)/.test(bot));
+});
+
+if (failures) { console.log(`${failures} failed`); process.exit(1); }

@@ -80,7 +80,10 @@ const load = () => {
   return jobs;
 };
 // A request, applied by the bot when this reply ends (it holds the only credential for the record).
+// A scheduled job's run (the bot sets BOT_SCHEDULED_RUN=1 for it) books nothing: a check never books another.
+const FROM_JOB = process.env.BOT_SCHEDULED_RUN === "1";
 const submit = (request) => {
+  if (FROM_JOB && request.op === "add") die("This run was started by a scheduled job, and a scheduled job never books another. Nothing was booked — report what you found, or stay silent if nothing changed.");
   mkdirSync(REQUESTS, { recursive: true });
   const name = `${Date.now().toString(36)}-${randomBytes(4).toString("hex")}.json`;
   writeFileSync(join(REQUESTS, name), JSON.stringify(request) + "\n", { flag: "wx" });

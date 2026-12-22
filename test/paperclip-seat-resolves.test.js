@@ -320,6 +320,28 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     }
   });
 
+  await check("a first answer or ruling that asks: the ask carries its reserved decision and is announced in that wake, once; unannounced, the next poll says it", async () => {
+    for (const [name, make, opts] of [["ordinary answer, setting off", null, {}], ["ordinary answer, setting on", null, { resolveOwn: true }], ["first ruling", heldBoard, {}]]) {
+      for (const fails of [false, true]) {
+        const r = routes();
+        const b = make ? make() : board({ by: { createdByAgentId: "agent-po" }, reportsTo: "agent-po" });
+        r.board = b;
+        let tries = 0;
+        const onOwnerAsk = async (a) => { if (++tries === 1 && fails) throw new Error("chat is down"); return r.onOwnerAsk(a); };
+        const seat = seatOn(b, { escalate: r.escalate, onOwnerAsk, log: r.log, ...opts })(async () => ASKS);
+        if (make) b.wake("r1");
+        await seat.tick();
+        assert.deepStrictEqual(r.calls.map((c) => c.operation), [ASK_OPERATION], `${name}: calls`);
+        assert.strictEqual(r.calls[0].reserved, "S0/S1 approval", name);
+        assert.strictEqual(tries, 1, `${name}: not announced in its own wake`);
+        assert.strictEqual(r.asks.length, fails ? 0 : 1, name);
+        await seat.tick();
+        assert.strictEqual(r.asks.length, 1, `${name}, fails ${fails}: after the next poll`);
+        assert.deepStrictEqual(r.calls.map((c) => c.operation), [ASK_OPERATION], `${name}: an unannounced ask was handed up`);
+      }
+    }
+  });
+
   await check("an ask naming something the router does not reserve is refused there and handed up in that wake", async () => {
     const r = routes();
     const b = board({ by: { createdByAgentId: "agent-em" }, reportsTo: "agent-po" });
@@ -402,7 +424,8 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     const seat = seatOn(b, { resolveOwn: true, log: r.log, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk });
     await heldTicks(b, seat, async () => ASKS);
     assert.ok(askCalls(r).length >= 1, `ask calls: ${r.calls.map((c) => c.operation)}`);
-    assert.strictEqual(r.asks.length, 1);
+    // Each wake here is a restarted seat, which may hand the same ask over again: onOwnerAsk posts one per owner card (announceAsk).
+    assert.strictEqual(new Set(r.asks.map((a) => `${a.ownerCardId} ${a.marker}`)).size, 1);
   });
 
   await check("a model that made its own hand-off or ask in the run is not overridden", async () => {

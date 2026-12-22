@@ -72,12 +72,15 @@ end of it.
 
 The three ways out are enforced in code, not left to the prompt. When any of
 these looks ends in a plain blocked reply, with no hand-off or ask made during the run
-and the card not resumed, the code puts the model's reply to the owner as an ask
-and announces it in that same wake (the scan skips an ask already announced);
-without the ask channel it hands the card up the reporting line through
-`process.escalate`; without a reporting line it escalates to
-`PAPERCLIP_ESCALATE_TO`. The model's own choice, when it makes one, stands (an
-ask it made is announced in that wake too).
+and the card not resumed, the code hands the card up the reporting line through
+`process.escalate`; without that client it escalates to
+`PAPERCLIP_ESCALATE_TO`. The code never makes an owner ask of its own: the
+router takes one only when it names a decision reserved for the owner, and only
+the model can say which it is. The model does so on its outcome line
+(`PAPERCLIP-OUTCOME: ask <the reserved decision>`); the code sends that ask and
+announces it in that same wake (the scan skips an ask already announced). An
+`ask` that names no decision is handed up like a plain block, with no ask sent.
+The model's own choice, when it makes one, stands.
 
 An ask counts as made only when a chat message is bound to it. If it could
 not be announced (no channel), the code hands the card up through

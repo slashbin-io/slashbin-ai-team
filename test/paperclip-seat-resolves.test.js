@@ -12,7 +12,7 @@ const { ASK_OPERATION, ASK_CARD_FIELD, ASK_CARD_IDENTIFIER_FIELD, RELAYED_MARK }
 const { mkdtempSync, readFileSync } = require("fs");
 const { join } = require("path");
 const { tmpdir } = require("os");
-const { createPaperclipPoller, parseResolveOwn, resolveOwnRouteProblem, parseEscalateTo, OUTCOME_MARK, COMMENT_WAKES, QUIET_MARK } = require("../lib/paperclip");
+const { createPaperclipPoller, parseResolveOwn, resolveOwnRouteProblem, parseEscalateTo, outcomeOf, OUTCOME_MARK, COMMENT_WAKES, QUIET_MARK } = require("../lib/paperclip");
 
 let pass = 0, fail = 0;
 async function check(label, fn) {
@@ -122,7 +122,14 @@ const seatOn = (b, opts = {}) => {
 const visible = (b) => b.comments.filter((c) => !c.deletedAt);
 const STUCK = `Nothing here is mine to do; it needs a decision.\n${OUTCOME_MARK} blocked`;
 const WAITING = `Another team is building the fix; nothing is needed from anyone.\n${OUTCOME_MARK} blocked until its pull request passes review`;
-const ASKS = `Ship the fix today? Yes ships it; no holds it to Monday.\n${OUTCOME_MARK} ask`;
+// What the router publishes as reserved for the owner; an ask naming none of it is refused, as on the live action.
+const RESERVED = ["pricing", "S0/S1 approval"];
+const notReserved = (body) => body.operation === ASK_OPERATION && !RESERVED.includes(body.reserved)
+  ? { ok: false, code: "not_reserved_for_ray", message: "This ask names no reserved decision. Resolve it up the chain with hand_up." } : null;
+const ASKS = `Ship the fix today? Yes ships it; no holds it to Monday.\n${OUTCOME_MARK} ask S0/S1 approval`;
+const ASKS_NONE = `Ship the fix today? Yes ships it; no holds it to Monday.\n${OUTCOME_MARK} ask`;
+/** A seat that asks the owner on its look, having answered with a plain block before it. */
+const asksOnLook = (p) => (/the block is your own|the hold stands, and nothing|You answered this card earlier that it waits/.test(p) ? ASKS : STUCK);
 const SEAT = { actorType: "agent", actorId: "agent-em" };
 const PERSON = { actorType: "user", actorId: "user-avery" };
 
@@ -170,7 +177,7 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     assert.match(p, /the block is your own/);
     assert.match(p, /Fixed:/);
     assert.match(p, /Handed up: end with the line PAPERCLIP-OUTCOME: escalate/);
-    assert.match(p, /Put to the owner: .*PAPERCLIP-OUTCOME: ask/);
+    assert.match(p, /Put to the owner: .*PAPERCLIP-OUTCOME: ask <the reserved decision>\. .*process\.escalation_policy/);
     assert.match(p, /Waiting on something already moving: .*PAPERCLIP-OUTCOME: blocked until/);
     assert.doesNotMatch(p, /call process\.escalate/, "a board run holds no agent key: it is never told to call process.escalate itself");
   });
@@ -229,6 +236,8 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     r.escalate = async (body) => {
       r.calls.push(body);
       const b = r.board;
+      const no = notReserved(body);
+      if (no) return no;
       if (body.operation === ASK_OPERATION) {
         b.comments.push({ id: `m${b.comments.length}`, authorAgentId: "agent-em", createdAt: new Date(Date.now() + b.comments.length).toISOString(), createdByRunId: "r2",
           body: marker({ card: "c-1", [ASK_CARD_FIELD]: "own-1", [ASK_CARD_IDENTIFIER_FIELD]: "R-1", hops: [{ from: "agent-em", to: "user-avery", operation: ASK_OPERATION, idempotencyKey: body.idempotencyKey, [ASK_CARD_FIELD]: "own-1" }] }) });
@@ -261,13 +270,15 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     for (const id of ["r1", "r2", "r3"]) { b.wake(id); await seat(answer).tick(); }
   }
 
-  await check("self-block second look, plain blocked reply, ask route: one ask is made and announced in that wake, never announced twice", async () => {
+  await check("self-block second look that asks, naming the reserved decision: one ask carrying it is made and announced in that wake, never announced twice", async () => {
     const r = routes();
-    const t = await blockedLater(SEAT, { opts: { resolveOwn: true, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk, log: r.log }, mutate: withBoard(r) });
+    const t = await blockedLater(SEAT, { opts: { resolveOwn: true, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk, log: r.log }, mutate: withBoard(r), reply: ASKS });
     assert.strictEqual(t.prompts.length, t.first + 1);
-    assert.strictEqual(askCalls(r).length, 1, `calls: ${r.calls.map((c) => c.operation)}`);
-    assert.match(askCalls(r)[0].decision, /Nothing here is mine to do; it needs a decision\./);
-    assert.ok(askCalls(r)[0].evidence && askCalls(r)[0].recommendation);
+    assert.deepStrictEqual(r.calls.map((c) => c.operation), [ASK_OPERATION]);
+    assert.match(askCalls(r)[0].decision, /Ship the fix today\?/);
+    assert.strictEqual(askCalls(r)[0].reserved, "S0/S1 approval");
+    assert.match(askCalls(r)[0].evidence, /S0\/S1 approval/);
+    assert.ok(askCalls(r)[0].recommendation);
     assert.strictEqual(r.asks.length, 1, "announced in the recovery wake");
     assert.strictEqual(r.asks[0].ownerCardId, "own-1");
     // The following polls scan the card again: the same ask is not announced twice.
@@ -287,12 +298,68 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     }
   });
 
-  await check("an ask line is the model's own owner ask: one ask, made by the seat's client and announced", async () => {
+  // The router refuses an ask that names no reserved decision, so none is sent: the card goes up the line at once.
+  await check("with an ask channel, a look that names no reserved decision (a bare ask, or a plain block) is handed up; no ask is sent, on every path", async () => {
+    for (const [name, reply] of [["bare ask", ASKS_NONE], ["plain block", STUCK]]) {
+      for (const path of ["self-block", "held", "answered"]) {
+        const r = routes();
+        const b = path === "held" ? heldBoard() : board({ by: { createdByAgentId: "agent-em" }, reportsTo: "agent-po" });
+        r.board = b;
+        const seat = seatOn(b, { resolveOwn: true, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk, log: r.log });
+        const answer = async (p) => (asksOnLook(p) === ASKS ? reply : STUCK);
+        if (path === "held") await heldTicks(b, seat, answer);
+        else {
+          await seat(answer).tick();
+          if (path === "self-block") blockAgain(b, SEAT, "rJob");
+          b.wake("r2"); await seat(answer).tick();
+        }
+        assert.deepStrictEqual(r.calls.map((c) => c.operation), ["hand_up"], `${name}, ${path}`);
+        assert.strictEqual(r.asks.length, 0, `${name}, ${path}: put to the owner`);
+        assert.strictEqual(b.card.assigneeAgentId, "agent-po", `${name}, ${path}: not handed up`);
+      }
+    }
+  });
+
+  await check("a first answer or ruling that asks: the ask carries its reserved decision and is announced in that wake, once; unannounced, the next poll says it", async () => {
+    for (const [name, make, opts] of [["ordinary answer, setting off", null, {}], ["ordinary answer, setting on", null, { resolveOwn: true }], ["first ruling", heldBoard, {}]]) {
+      for (const fails of [false, true]) {
+        const r = routes();
+        const b = make ? make() : board({ by: { createdByAgentId: "agent-po" }, reportsTo: "agent-po" });
+        r.board = b;
+        let tries = 0;
+        const onOwnerAsk = async (a) => { if (++tries === 1 && fails) throw new Error("chat is down"); return r.onOwnerAsk(a); };
+        const seat = seatOn(b, { escalate: r.escalate, onOwnerAsk, log: r.log, ...opts })(async () => ASKS);
+        if (make) b.wake("r1");
+        await seat.tick();
+        assert.deepStrictEqual(r.calls.map((c) => c.operation), [ASK_OPERATION], `${name}: calls`);
+        assert.strictEqual(r.calls[0].reserved, "S0/S1 approval", name);
+        assert.strictEqual(tries, 1, `${name}: not announced in its own wake`);
+        assert.strictEqual(r.asks.length, fails ? 0 : 1, name);
+        await seat.tick();
+        assert.strictEqual(r.asks.length, 1, `${name}, fails ${fails}: after the next poll`);
+        assert.deepStrictEqual(r.calls.map((c) => c.operation), [ASK_OPERATION], `${name}: an unannounced ask was handed up`);
+      }
+    }
+  });
+
+  await check("an ask naming something the router does not reserve is refused there and handed up in that wake", async () => {
     const r = routes();
-    const t = await blockedLater(SEAT, { opts: { resolveOwn: true, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk, log: r.log }, mutate: withBoard(r), reply: ASKS });
-    assert.strictEqual(askCalls(r).length, 1, `calls: ${r.calls.map((c) => c.operation)}`);
-    assert.match(askCalls(r)[0].decision, /Ship the fix today\?/);
-    assert.strictEqual(r.asks.length, 1);
+    const b = board({ by: { createdByAgentId: "agent-em" }, reportsTo: "agent-po" });
+    r.board = b;
+    await seatOn(b, { resolveOwn: true, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk, log: r.log })(async () => `Which font?\n${OUTCOME_MARK} ask the font`).tick();
+    assert.deepStrictEqual(r.calls.map((c) => c.operation), [ASK_OPERATION, "hand_up"]);
+    assert.strictEqual(r.asks.length, 0);
+    assert.strictEqual(b.card.assigneeAgentId, "agent-po");
+  });
+
+  await check("the ask line's reserved decision is read as the router spells it, whatever markup is round it", () => {
+    for (const [line, want] of [["ask pricing", "pricing"], ["ask: S0/S1 approval.", "S0/S1 approval"], ["ask \"pricing\"", "pricing"], ["ask <pricing>", "pricing"], ["ask", null], ["ask.", null]]) {
+      const o = outcomeOf(`Q?\n${OUTCOME_MARK} ${line}`);
+      assert.deepStrictEqual([o.ask, o.status, o.reserved], [true, "blocked", want], line);
+    }
+    const bold = outcomeOf(`Q?\n**${OUTCOME_MARK} ask pricing**`);
+    assert.deepStrictEqual([bold.ask, bold.reserved], [true, "pricing"], "bold");
+    assert.strictEqual(outcomeOf(`Q?\n${OUTCOME_MARK} blocked`).reserved, null);
   });
 
   await check("self-block second look, plain reply, hand-up route (reporting line, no ask channel, no holder): the card is handed up", async () => {
@@ -318,18 +385,18 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     assert.strictEqual(t.b.card.status, "blocked");
   });
 
-  await check("held escalation second look, plain reply: ask route asks and announces in that wake; hand-up route hands up; holder route escalates", async () => {
+  await check("held escalation second look: an ask is made and announced in that wake; a plain reply on the hand-up route hands up; holder route escalates", async () => {
     for (const mode of ["ask", "hand_up", "holder"]) {
       const r = routes();
       const b = heldBoard();
       r.board = b;
       const opts = mode === "ask" ? { escalate: r.escalate, onOwnerAsk: r.onOwnerAsk } : mode === "hand_up" ? { escalate: r.escalate } : ROUTE;
       const seat = seatOn(b, { resolveOwn: true, log: r.log, ...opts });
-      await heldTicks(b, seat, async () => STUCK);
+      await heldTicks(b, seat, async (p) => (mode === "ask" ? asksOnLook(p) : STUCK));
       if (mode === "ask") {
         assert.strictEqual(askCalls(r).length, 1, `ask calls: ${r.calls.map((c) => c.operation)}`);
         assert.strictEqual(r.asks.length, 1, "announced in the recovery wake");
-        b.wake("r4"); await seat(async () => STUCK).tick();
+        b.wake("r4"); await seat(async (p) => asksOnLook(p)).tick();
         assert.strictEqual(r.asks.length, 1, "announced twice");
       } else if (mode === "hand_up") {
         assert.deepStrictEqual(r.calls.map((c) => c.operation), ["hand_up"]);
@@ -357,7 +424,8 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     const seat = seatOn(b, { resolveOwn: true, log: r.log, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk });
     await heldTicks(b, seat, async () => ASKS);
     assert.ok(askCalls(r).length >= 1, `ask calls: ${r.calls.map((c) => c.operation)}`);
-    assert.strictEqual(r.asks.length, 1);
+    // Each wake here is a restarted seat, which may hand the same ask over again: onOwnerAsk posts one per owner card (announceAsk).
+    assert.strictEqual(new Set(r.asks.map((a) => `${a.ownerCardId} ${a.marker}`)).size, 1);
   });
 
   await check("a model that made its own hand-off or ask in the run is not overridden", async () => {
@@ -367,7 +435,7 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     const seat = seatOn(b, { resolveOwn: true, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk, log: r.log });
     const answer = async (p) => {
       // Second look: the model asks the owner itself, through the action, then reports.
-      if (/the block is your own/.test(p)) await r.escalate({ operation: ASK_OPERATION, issue: "c-1", idempotencyKey: "own-choice", decision: "Which way?" });
+      if (/the block is your own/.test(p)) await r.escalate({ operation: ASK_OPERATION, issue: "c-1", idempotencyKey: "own-choice", reserved: "pricing", decision: "Which way?" });
       return STUCK;
     };
     await seat(answer).tick();
@@ -398,7 +466,7 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
       const opts = mode === "ask" ? { escalate: r.escalate, onOwnerAsk: r.onOwnerAsk } : mode === "hand_up" ? { escalate: r.escalate } : ROUTE;
       const seat = seatOn(b, { resolveOwn: true, log: r.log, ...opts });
       const prompts = [];
-      const answer = async (p) => { prompts.push(p); return STUCK; };
+      const answer = async (p) => { prompts.push(p); return mode === "ask" ? asksOnLook(p) : STUCK; };
       await seat(answer).tick();
       blockAgain(b, SEAT, "rJob"); b.wake("r2");
       await seat(answer).tick();
@@ -418,7 +486,7 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
       const opts = mode === "ask" ? { escalate: r.escalate, onOwnerAsk: r.onOwnerAsk } : mode === "hand_up" ? { escalate: r.escalate } : ROUTE;
       const seat = seatOn(b, { resolveOwn: true, log: r.log, ...opts });
       const prompts = [];
-      await heldTicks(b, seat, async (p) => { prompts.push(p); return STUCK; });
+      await heldTicks(b, seat, async (p) => { prompts.push(p); return mode === "ask" ? asksOnLook(p) : STUCK; });
       assert.strictEqual(prompts.length, 2, `${mode}: ${prompts.length} runs`);
       if (mode === "ask") { assert.strictEqual(askCalls(r).length, 1, `${mode}: ${r.calls.map((c) => c.operation)}`); assert.strictEqual(r.asks.length, 1); }
       else if (mode === "hand_up") assert.deepStrictEqual(r.calls.map((c) => c.operation), ["hand_up"]);
@@ -433,7 +501,7 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
       const r = routes();
       r.onOwnerAsk = unbound(r);
       const prompts = [];
-      const answer = async (p) => { prompts.push(p); return STUCK; };
+      const answer = async (p) => { prompts.push(p); return asksOnLook(p); };
       let b, seat;
       if (path === "held") { b = heldBoard(); r.board = b; seat = seatOn(b, { resolveOwn: true, log: r.log, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk }); await heldTicks(b, seat, answer); }
       else {
@@ -457,7 +525,7 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
       r.onOwnerAsk = unbound(r);
       const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
       const prompts = [];
-      const answer = async (p) => { prompts.push(p); return STUCK; };
+      const answer = async (p) => { prompts.push(p); return asksOnLook(p); };
       // No reporting line, and a router with no terminal: nowhere to hand up to.
       r.noTerminal = true;
       const b = path === "held" ? heldBoard() : board({ by: { createdByAgentId: "agent-em" } });
@@ -507,12 +575,12 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
   // again with nothing open it waits on: with the setting on, one look per
   // answer, ending in the same three ways out as a seat's own block.
   /** The seat answers the ask blocked (r1); `mutate` changes the board; the board wakes it again (r2). */
-  async function answeredWait({ opts = {}, reportsTo = null, mutate = () => {}, r = null } = {}) {
+  async function answeredWait({ opts = {}, reportsTo = null, mutate = () => {}, r = null, reply = () => STUCK } = {}) {
     const b = board({ by: { createdByAgentId: "agent-em" }, reportsTo });
     if (r) r.board = b;
     const seat = seatOn(b, opts);
     const prompts = [];
-    const answer = async (p) => { prompts.push(p); return STUCK; };
+    const answer = async (p) => { prompts.push(p); return reply(p); };
     await seat(answer).tick();
     mutate(b);
     b.wake("r2");
@@ -529,20 +597,20 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     assert.match(p, /Nothing here is mine to do; it needs a decision\./, "the look is not told what it answered");
     assert.match(p, /Fixed:/);
     assert.match(p, /Handed up: end with the line PAPERCLIP-OUTCOME: escalate/);
-    assert.match(p, /Put to the owner: .*PAPERCLIP-OUTCOME: ask/);
+    assert.match(p, /Put to the owner: .*PAPERCLIP-OUTCOME: ask <the reserved decision>\. .*process\.escalation_policy/);
     assert.match(p, /Waiting on something already moving: .*PAPERCLIP-OUTCOME: blocked until/);
     assert.doesNotMatch(p, /call process\.escalate/, "a board run holds no agent key: it is never told to call process.escalate itself");
   });
 
-  await check("an answered ask's look that ends in a plain block is routed by the code: ask (announced in that wake), hand-up, or the holder", async () => {
+  await check("an answered ask's look: an ask it makes is announced in that wake; a plain block is routed by the code, handed up or to the holder", async () => {
     for (const mode of ["ask", "hand_up", "holder"]) {
       const r = routes();
       const opts = mode === "ask" ? { escalate: r.escalate, onOwnerAsk: r.onOwnerAsk } : mode === "hand_up" ? { escalate: r.escalate } : ROUTE;
-      const t = await answeredWait({ opts: { resolveOwn: true, log: r.log, ...opts }, reportsTo: "agent-po", r });
+      const t = await answeredWait({ opts: { resolveOwn: true, log: r.log, ...opts }, reportsTo: "agent-po", r, ...(mode === "ask" ? { reply: asksOnLook } : {}) });
       assert.strictEqual(t.prompts.length, 2, `${mode}: ${t.prompts.length} runs`);
       if (mode === "ask") {
         assert.deepStrictEqual(r.calls.map((c) => c.operation), [ASK_OPERATION]);
-        assert.match(askCalls(r)[0].decision, /Nothing here is mine to do; it needs a decision\./);
+        assert.match(askCalls(r)[0].decision, /Ship the fix today\?/);
         assert.strictEqual(r.asks.length, 1, "not announced in the look's wake");
         assert.strictEqual(r.asks[0].ownerCardId, "own-1");
       } else if (mode === "hand_up") {
@@ -559,7 +627,7 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
   await check("an answered ask's look whose ask could not be announced and cannot be handed up is not used up: the next wake looks again", async () => {
     const r = routes();
     r.onOwnerAsk = unbound(r);
-    const t = await answeredWait({ opts: { resolveOwn: true, log: r.log, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk }, r });
+    const t = await answeredWait({ opts: { resolveOwn: true, log: r.log, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk }, r, reply: asksOnLook });
     assert.strictEqual(t.prompts.length, 2);
     assert.ok(r.warns.some((w) => /nothing is used up, the next wake tries again/.test(w)), `warns ${r.warns}`);
     assert.deepStrictEqual(t.b.card.blockedBy ?? [], [], "the owner card is still a blocker");
@@ -570,7 +638,7 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
 
   await check("a second wake on the same answer gets the note; a newer answer re-arms the look", async () => {
     const r = routes();
-    const t = await answeredWait({ opts: { resolveOwn: true, log: r.log, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk }, r });
+    const t = await answeredWait({ opts: { resolveOwn: true, log: r.log, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk }, r, reply: asksOnLook });
     assert.strictEqual(t.prompts.length, 2);
     // The owner's card is taken off the card's links undone: the look's own answer is what stands.
     t.b.card.blockedBy = [];
@@ -603,6 +671,8 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     r.escalate = async (body) => {
       r.calls.push(body);
       const b = r.board;
+      const no = notReserved(body);
+      if (no) return no;
       const replay = hops.find((h) => h.idempotencyKey === body.idempotencyKey && h.operation === body.operation);
       // A router with no terminal: a seat with no manager has no one above it.
       if (body.operation === "hand_up" && !b.reportsTo) return { ok: false, code: "top_of_chain", message: "no one above" };
@@ -641,11 +711,11 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
     return r;
   }
   /** An answered wait looked at and put to the owner; the owner answers; the newer ask is answered blocked (r3); the next wake (r4) is its look. */
-  async function newerAnswer({ recorded, reportsTo = null, bound = () => true, look = STUCK, legacy = false }) {
+  async function newerAnswer({ recorded, reportsTo = null, bound = () => true, look = ASKS, legacy = false }) {
     const r = liveAsks({ legacy });
     const onOwnerAsk = async (a) => { r.asks.push(a); return bound(); };
     let n = 0;
-    const answer = async (p) => { t.prompts.push(p); return ++n === 4 ? look : STUCK; };
+    const answer = async (p) => { t.prompts.push(p); return ++n === 4 ? look : asksOnLook(p); };
     const t = { prompts: [] };
     const b = board({ by: { createdByAgentId: "agent-em" }, reportsTo });
     r.board = b;
@@ -802,7 +872,7 @@ async function blockedLater(actor, { opts = {}, mutate = () => {}, reply = STUCK
 
   await check("a second look that answered still asks: the guard is the non-answer, not the look", async () => {
     const r = routes();
-    const t = await blockedLater(SEAT, { opts: { resolveOwn: true, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk, log: r.log }, mutate: withBoard(r) });
+    await blockedLater(SEAT, { opts: { resolveOwn: true, escalate: r.escalate, onOwnerAsk: r.onOwnerAsk, log: r.log }, mutate: withBoard(r), reply: ASKS });
     assert.strictEqual(askCalls(r).length, 1);
   });
 

@@ -95,7 +95,8 @@ A hand-up is a record on the card (`process.escalate`), never a chat message. La
 route a card to a ruling seat (`ESCALATION_LABELS`, plus `PAPERCLIP_ESCALATION_LABELS`):
 `Needs EM ruling` is the default. A card labelled for another seat is that seat's: do not rule on it. The end of the chain is
 where the router's `escalation_policy` says (`chain.terminal`), never an env value. A reserved decision becomes one linked
-To Do card for the owner (`request_ray_action`); the origin card stays blocked. The owner's
+To Do card for the owner (`request_ray_action`), only when the ask names it as the router's policy
+spells it; an ask that names none is handed up. The origin card stays blocked. The owner's
 answer counts only from the owner's own login (`record_answer`).
 
 ## 6. Limits, one place

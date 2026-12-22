@@ -277,7 +277,7 @@ For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
 | Variable | Default | Description |
 |---|---|---|
 | `BOT_RUNTIME` | `claude` | The agent CLI this bot runs on: `claude` (Claude Code) or `codex` (OpenAI Codex CLI). Every run the bot makes — Discord, scheduled jobs, summaries, board tasks — uses it, and `npm run doctor` checks only it. No fallback to the other, and a session is never moved between them: after a switch each channel starts fresh. Anything else stops the bot at startup. See [docs/runtimes.md](docs/runtimes.md) |
-| `BOT_MODEL` | CLI default | The model, for whichever runtime is selected, e.g. `claude-opus-5` on Claude |
+| `BOT_MODEL` | CLI default | The model, for whichever runtime is selected, e.g. `claude-opus-5-6` on Claude |
 | `CLAUDE_MODEL` | CLI default | Claude only: the model when `BOT_MODEL` is unset, as before. Set on a Codex bot, it stops the bot at startup |
 | `SUMMARIZE_MODEL` | the bot's model | A cheaper model is fine here; it must belong to the bot's runtime |
 | `BOT_BOARD_MODEL` | the bot's model | The model for Paperclip task runs; a cheaper one fits when judgement work forks to its own skill model |

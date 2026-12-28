@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A chat message refused by a usage limit is answered in plain words** (`refusalReply`, `lib/refusal.js`). The reply was `Error: Claude exited with code 1`, and on a resumed session it added that work had started and to send `/fresh`; both read as a crash. It now says the limit was reached and when it lifts. The session is kept.
+
 ### Added
 - **A production grant that failed to record says so on the card** (`lib/grant-answer.js`). When recording the operator's yes fails, one note goes where he wrote it (his yes is not recorded, the error, retried every poll, how to grant by hand), marked so it posts once per comment; the origin card no longer answers it with the held note.
 - **A routine's card can be answered by a command, with no model run** (`PAPERCLIP_ROUTINE_RUNNER`, `lib/routine-runner.js`). A card a routine opened, with no comment on it yet, is handed to the command first: exit 0 and its output is the card's answer, exit 3 and the model is started, anything else is logged and the model is started. Unset, nothing changes. A routine whose card only says "run this job and post the result" cost a full model session each time it fired.

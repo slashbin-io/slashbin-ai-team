@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Read-only: list the human members of every Discord server this bot is in.
 // Prints server, user id, username and display name, tab-separated. Writes nothing.
-// Used to fill registry people's Discord identities (EM#5422).
+// Used to fill registry people's Discord identities.
 //   doppler run --project slashbin-io --config prd -- node scripts/discord-members.mjs
 // Reads DISCORD_TOKEN, or EM_DISCORD_TOKEN when run outside pm2.
 //

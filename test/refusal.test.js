@@ -4,7 +4,7 @@
  * Claude's as defaults and every one of them a setting.
  */
 const assert = require("assert");
-const { parseRunnerRefusal, detectRefusal, parseReset, DEFAULT_RULES, CLAUDE_REFUSAL_PATTERNS } = require("../lib/refusal");
+const { parseRunnerRefusal, detectRefusal, refusalReply, parseReset, DEFAULT_RULES, CLAUDE_REFUSAL_PATTERNS } = require("../lib/refusal");
 
 let pass = 0, fail = 0;
 function check(label, fn) {
@@ -119,6 +119,34 @@ check("the burst threshold trips: 3 within 15 minutes across cards, not 3 spread
   assert.deepStrictEqual([rules.policyBlockThreshold, rules.policyBlockWindowMinutes], [2, 5]);
   assert.deepStrictEqual([parseRules({}).policyBlockThreshold, parseRules({}).policyBlockWindowMinutes], [3, 15]);
   assert.throws(() => parseRules({ RUNNER_POLICY_BLOCK_THRESHOLD: "0" }), /positive/);
+});
+
+check("a refused message is answered in plain words: the reset, no crash wording, not the runner's own text", () => {
+  const refusal = detectRefusal({ stdout: BANNER }, DEFAULT_RULES, NOW);
+  const said = refusalReply({ message: "Claude exited with code 1 after 8s", refusal, toolCalls: 0, producedText: true }, { timeZone: "America/Chicago" });
+  assert.match(said, /usage limit/);
+  assert.match(said, /Thu, Nov 5, 3:00\sAM CST/);
+  assert.match(said, /send it again after that/);
+  assert.doesNotMatch(said, /exited with code|\/fresh|already started|You've hit/);
+});
+
+check("a refusal with no stated reset says so; one that had run tools says to check what landed", () => {
+  const said = refusalReply({ refusal: { reason: "API Error: Rate limited" }, toolCalls: 3 });
+  assert.match(said, /don't have a time/);
+  assert.match(said, /check what it finished/);
+});
+
+check("a policy block is not called a usage limit", () => {
+  const said = refusalReply({ refusal: { kind: "policy_block", reason: "x" } });
+  assert.match(said, /declined this request/);
+  assert.doesNotMatch(said, /usage limit/);
+});
+
+check("bot.js posts it, and a refused resume keeps its session without the 'send /fresh' note", () => {
+  const src = require("fs").readFileSync(require("path").join(__dirname, "..", "bot.js"), "utf8");
+  assert.match(src, /msg\.reply\(err\.refusal \? refusalReply\(err, \{ timeZone: BOT_TIMEZONE \}\)/);
+  const rethrow = src.indexOf("if (err?.refusal) throw err;");
+  assert.ok(rethrow > -1 && rethrow < src.indexOf("If this keeps happening, send /fresh"));
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);

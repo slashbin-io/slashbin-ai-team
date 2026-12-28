@@ -126,4 +126,21 @@ assert.ok(
   "REPLY_FINAL_TEXT_ONLY must default off"
 );
 
-console.log("final-text-only: 6 checks passed");
+// 7. A Stop hook refuses a draft: only the answer written after the refusal is
+//    posted. Event shape recorded from Claude Code 2.1.358 (stream-json).
+{
+  const refused = [
+    text("The refused draft."),
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "Stop hook feedback:\n[gate]: rewrite it" }] },
+      isSynthetic: true, hook_feedback: { event: "Stop", text_at: 20 } },
+    text("The corrected answer."),
+  ];
+  assert.strictEqual(run(true, refused).turnText, "The corrected answer.");
+  assert.strictEqual(run(false, refused, { finalTextOnly: true }).turnText, "The corrected answer.");
+  assert.strictEqual(run(false, refused).turnText, "The refused draft.\n\nThe corrected answer.");
+  // A tool result is a user event too and must not drop text.
+  const toolResult = { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } };
+  assert.strictEqual(run(true, [text("Answer."), toolResult]).turnText, "Answer.");
+}
+
+console.log("final-text-only: 7 checks passed");

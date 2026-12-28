@@ -3008,6 +3008,16 @@ function handleStreamEvent(event, reqLog, sendMessage, state) {
       }
       break;
 
+    case "user":
+      // A Stop hook refused the text just written and Claude is about to write it
+      // again. The refused draft is a working note like any text before a tool
+      // call: without this the reader gets the draft and its correction together.
+      if ((REPLY_FINAL_TEXT_ONLY || state.finalTextOnly) && event.hook_feedback?.event === "Stop") {
+        state.setTurnText("");
+        reqLog.info("Dropped a draft a Stop hook refused");
+      }
+      break;
+
     case "result":
       // subtype tells a step-cap stop apart from a real crash — both exit non-zero
       state.resultSubtype = event.subtype;

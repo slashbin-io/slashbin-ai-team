@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **A draft a `Stop` hook refused is no longer posted** (`handleStreamEvent`, with `REPLY_FINAL_TEXT_ONLY` on, and in every card answer). The reader got the refused draft and its correction in one message
 - **A chat message refused by a usage limit is answered in plain words** (`refusalReply`, `lib/refusal.js`). The reply was `Error: Claude exited with code 1`, and on a resumed session it added that work had started and to send `/fresh`; both read as a crash. It now says the limit was reached and when it lifts. The session is kept.
 
 ### Added

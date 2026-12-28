@@ -29,7 +29,7 @@ const { unbackedCommitments, commitmentCorrection } = require("./lib/unbacked-co
 const { isWakeJob, buildWakePrompt } = require("./lib/wake");
 const { signalRefusal, normalizeSignal, tokenMatches: bridgeTokenMatches } = require("./lib/bridge-signal");
 const { createOwnerAsks, createOwnerAskStore, announceAsk, announceGrantAsks, recoverUnsentAsks, answerAsk, routeReply, idsIn, replyContext, whichMessage } = require("./lib/owner-asks");
-const { parseRunnerRefusal, detectRefusal, createPolicyBlockCounter, DEFAULT_RULES: RUNNER_REFUSAL_DEFAULTS } = require("./lib/refusal");
+const { parseRunnerRefusal, detectRefusal, refusalReply, createPolicyBlockCounter, DEFAULT_RULES: RUNNER_REFUSAL_DEFAULTS } = require("./lib/refusal");
 const { parseRoutineRunner, createRoutineRunner } = require("./lib/routine-runner");
 const { parseAlertConfig, isAlert, createAlertQueue } = require("./lib/alert-runner");
 const { createPaperclipPoller, paperclipBoards, boardKeyEnvs, replyCollector, parseIntake, parseRewake, parseResolveOwn, resolveOwnRouteProblem } = require("./lib/paperclip");
@@ -1982,7 +1982,7 @@ client?.on("messageCreate", async (msg) => {
       reqLog.info({ err }, "Suppressed error from intentional kill");
     } else {
       reqLog.error({ err }, "Claude invocation failed");
-      await msg.reply(`Error: ${err.message}`);
+      await msg.reply(err.refusal ? refusalReply(err, { timeZone: BOT_TIMEZONE }) : `Error: ${err.message}`);
     }
   }
 });
@@ -2452,6 +2452,9 @@ async function runClaudeRun(prompt, channelId, reqLog, sendMessage, attachments 
     } catch (err) {
       // Refused before it launched (the poller's preflight): nothing ran, the session stands.
       if (err?.launchRefused) throw err;
+      // Refused by a usage limit or a policy block: the session is sound, so it is kept,
+      // and the note below ("send /fresh") would be wrong advice.
+      if (err?.refusal) throw err;
       if (!isSafeToRetryFresh(err)) {
         // Keep the session. It exists and holds the conversation, so the user's
         // NEXT message continues where the crash left off. If the session is

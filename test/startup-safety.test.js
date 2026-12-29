@@ -109,7 +109,7 @@ check("legacy state is migrated, never silently discarded", () => {
 
 check("resolved paths are published to skills, so nothing has to hardcode one", () => {
   for (const v of ["BOT_STATE_DIR", "BOT_SUMMARIES_DIR", "BOT_BUFFER_FILE", "BOT_SESSIONS_FILE", "BOT_OUTBOX_DIR"]) {
-    assert.ok(new RegExp(`cleanEnv\\.${v} =`).test(bot), `${v} is not exported to the child`);
+    assert.ok(new RegExp(`\\b${v}: `).test(bot), `${v} is not exported to the child`);
   }
 });
 
@@ -119,7 +119,6 @@ check("a user's schedules live outside the repo, with the rest of the runtime st
   // none of those, and a working tree loses them to `git clean -x` or a
   // re-clone. Gitignored is not safe, only invisible.
   for (const [name, decl] of [["SCHEDULES_FILE", 'join(STATE_DIR, "schedules.json")'],
-                              ["JOB_HISTORY_FILE", 'join(STATE_DIR, "job-history.jsonl")'],
                               ["CHECKPOINT_FILE", 'join(STATE_DIR, ".checkpoints.json")']]) {
     assert.ok(bot.includes(`const ${name} = ${decl}`), `${name} must resolve under the state root`);
   }
@@ -160,7 +159,8 @@ check("a job may pin its own timezone", () => {
 });
 
 check("the schedules path is published so a skill can create jobs", () => {
-  assert.ok(/cleanEnv\.BOT_SCHEDULES_FILE = SCHEDULES_FILE/.test(bot),
+  // Published from the run's memory: the bot's file, or in private mode the channel's own.
+  assert.ok(/BOT_SCHEDULES_FILE: memory\.schedules,/.test(bot) && /schedules: SCHEDULES_VIEW,/.test(bot),
     "without this a scheduling skill would have to hardcode the path");
 });
 
@@ -186,11 +186,14 @@ check("a colliding bot command warns at startup", () => {
   assert.ok(/can NEVER run/.test(bot), "the warning must say the command cannot run, not merely that it exists");
 });
 
-check("collision detection looks where Claude Code actually looks", () => {
+check("collision detection looks where the selected runtime actually looks", () => {
   const fn = /function shadowedCommands\(\)[\s\S]*?\n}/.exec(bot)[0];
-  assert.ok(/\.claude", "commands"/.test(fn), "must check .claude/commands");
-  assert.ok(/\.claude", "skills"/.test(fn), "must check .claude/skills");
-  assert.ok(/CLAUDE_CWD/.test(fn), "must look in the BOT's project, not the harness");
+  assert.ok(/LAYOUT\.commands/.test(fn), "must read the runtime's command directories");
+  assert.ok(/repoLayout\(RUNTIME\.name, CLAUDE_CWD\)/.test(bot), "layout must be the BOT's project, for the selected runtime");
+  const { repoLayout } = require("../lib/runtime/layout");
+  const dirs = (rt) => repoLayout(rt, "/r").commands.map(([d]) => d);
+  assert.deepStrictEqual(dirs("claude"), ["/r/.claude/commands", "/r/.claude/skills"], "Claude must check .claude/commands and .claude/skills");
+  assert.deepStrictEqual(dirs("codex"), ["/r/.agents/skills"], "Codex must check .agents/skills, and only that");
 });
 
 check("a bot cannot override the harness stop command", () => {
@@ -222,7 +225,8 @@ check("seen channels survive a restart", () => {
   // invisible after a restart if that were the only source.
   const fn = /function recordSeenChannel\([\s\S]*?\n}/.exec(bot);
   assert.ok(fn, "recordSeenChannel not found");
-  assert.ok(/writeFileSync\(SEEN_CHANNELS_FILE/.test(fn[0]), "seen channels are not persisted");
+  assert.ok(/channelState\.recordSeen\(/.test(fn[0]), "seen channels are not persisted to the company record");
+  assert.ok(!/writeFileSync/.test(fn[0]), "seen channels must not go back to a local file");
   assert.ok(/join\(STATE_DIR, "seen-channels\.json"\)/.test(bot),
     "the record must live under the state root with the rest of the bot's memory");
 });
@@ -242,9 +246,9 @@ check("attachments are keyed on the ATTACHMENT id, not the message id", () => {
   // A message can carry several files and nothing requires their names to differ.
   // Keyed on messageId, two `report.csv` on one message produced the same path,
   // and the existsSync short-circuit handed back the FIRST file for the second.
-  assert.ok(/join\(ATTACHMENTS_DIR, `\$\{attachment\.id\}-/.test(bot),
+  assert.ok(/join\((ATTACHMENTS_DIR|dir), `\$\{attachment\.id\}-/.test(bot),
     "attachment path must be keyed on attachment.id");
-  assert.ok(!/join\(ATTACHMENTS_DIR, `\$\{messageId\}-/.test(bot),
+  assert.ok(!/join\((ATTACHMENTS_DIR|dir), `\$\{messageId\}-/.test(bot),
     "still keyed on messageId — two same-named files on one message collide");
 });
 
@@ -266,6 +270,17 @@ check("the shared outbox is only swept when nothing else is running", () => {
     "the shared-root fallback must be guarded on no other run being in flight");
 });
 
+check("a run that ends in an error gives its concurrency slot back", () => {
+  // A launch the board refuses ends with an error and never closes. Two of
+  // them held both default slots, and every chat request then got the busy reply.
+  const m = /child\.on\("error", \(err\) => \{([\s\S]*?)\n    \}\);/.exec(bot);
+  assert.ok(m, "the run's error handler was not found");
+  assert.ok(/activeProcesses\.get\(channelId\) === child\) activeProcesses\.delete\(channelId\)/.test(m[1]),
+    "the error handler must release this run's registration");
+  assert.ok(m[1].indexOf("activeProcesses.delete") < m[1].indexOf("launchRefused"),
+    "the slot must be released before the refused launch returns");
+});
+
 check("there is exactly ONE summarization implementation", () => {
   // It lived in four places across two files: two prompt-and-spawn copies in
   // bot.js, one in summarize.js, and writeSummary separately in both. Every
@@ -278,9 +293,11 @@ check("there is exactly ONE summarization implementation", () => {
   const promptCopies = [bot, sum, core].filter((f) => /Topics discussed/.test(f)).length;
   assert.strictEqual(promptCopies, 1, "the summarization prompt exists in more than one file");
 
-  assert.ok(!/spawn\(CLAUDE_BIN/.test(sum), "summarize.js still spawns Claude itself");
-  // bot.js keeps exactly one spawn — the agent. Summarization is not it.
-  assert.strictEqual((bot.match(/spawn\(CLAUDE_BIN/g) || []).length, 1,
+  assert.ok(!/spawn\((CLAUDE_BIN|RUNTIME\.bin)/.test(sum), "summarize.js still spawns Claude itself");
+  // bot.js keeps exactly one spawn — the agent, on whichever runtime is set.
+  // Summarization is not it.
+  // (Started through launchCommand, which confines it when BOT_CONFINE=true.)
+  assert.strictEqual((bot.match(/spawn\((CLAUDE_BIN|RUNTIME\.bin|launch\.bin)/g) || []).length, 1,
     "bot.js should spawn Claude once (the agent); summarization goes through the module");
 
   for (const f of [bot, sum]) {
@@ -364,16 +381,18 @@ check("bypass keeps BOT_PERMISSION_DENY", () => {
   const fn = /function permissionArgs[\s\S]*?\n}/.exec(bot)[0];
   const bypass = /if \(PERMISSION_MODE === "bypass"\) \{[\s\S]*?\n  \}/.exec(fn);
   assert.ok(bypass, "bypass branch not found");
-  assert.ok(/PERMISSION_DENY \? \["--disallowedTools", PERMISSION_DENY\]/.test(bypass[0]),
+  assert.ok(/const deny = \[PERMISSION_DENY, /.test(fn) && /deny\.length \? \["--disallowedTools", \.\.\.deny\]/.test(bypass[0]),
     "the bypass branch drops the deny list");
 });
 
 check("BOT_SETTINGS reaches every session", () => {
-  assert.ok(/\.\.\.settingsArgs\(\{ board: Boolean\(opts\.noBufferContext\) \}\),/.test(bot), "the session argv never passes --settings");
+  assert.ok(/\.\.\.settingsArgs\(\{ board: narrowBoard, tmpDir: boardTmp \}\),/.test(bot), "the session argv never passes --settings");
   // A board run's settings are the bot's own with the sandbox layered on, never instead of them.
   const fn = /function settingsArgs[\s\S]*?\n}/.exec(bot)[0];
   assert.ok(/if \(!board\) return SESSION_SETTINGS \? \["--settings", SESSION_SETTINGS\] : \[\];/.test(fn), "a Discord run lost BOT_SETTINGS");
-  assert.ok(/boardSettings\(base,/.test(fn) && /SESSION_SETTINGS/.test(fn.split("boardSettings")[0]), "a board run dropped BOT_SETTINGS");
+  assert.ok(/boardSettings\(botSettings\(\),/.test(fn), "a board run dropped BOT_SETTINGS");
+  const read = /function botSettings[\s\S]*?\n}/.exec(bot)[0];
+  assert.ok(/SESSION_SETTINGS/.test(read) && /readFileSync\(resolve\(CLAUDE_CWD, SESSION_SETTINGS\)/.test(read), "the bot's settings are not what BOT_SETTINGS names");
 });
 
 check("restricted is the default, bypass must be asked for", () => {
@@ -412,7 +431,7 @@ check("restricted sessions deny what is not pre-approved, so MCP tools are gated
   const guarded = /function permissionArgs[\s\S]*?\n}/.exec(bot)[0];
   assert.ok((guarded.match(/"dontAsk"/g) || []).length >= 1,
     "the restricted session path must run in dontAsk");
-  assert.ok(/"--allowedTools", attachmentReadRule\(ATTACHMENTS_DIR\),\s*\.\.\.\(PERMISSION_ALLOW \? \[PERMISSION_ALLOW\]/.test(guarded),
+  assert.ok(/"--allowedTools", attachmentReadRule\(attachmentsDir\),\s*\.\.\.\(PERMISSION_ALLOW \? \[PERMISSION_ALLOW\]/.test(guarded),
     "BOT_PERMISSION_ALLOW must reach --allowedTools, after the uploads-folder rule");
   assert.ok(!/"--allowedTools"/.test(bot.replace(guarded, "")),
     "--allowedTools outside permissionArgs() restricts nothing without dontAsk");
@@ -530,11 +549,15 @@ check("manager distinguishes connected from merely alive", () => {
   assert.ok(/\.ready/.test(manager), "manager has no readiness signal, so status cannot tell deaf from healthy");
 });
 
-check("bot writes a readiness marker only once Discord is ready", () => {
+check("bot writes a readiness marker only once every surface is ready", () => {
   assert.ok(/markReady\(\)/.test(bot), "no readiness marker written");
-  const readyIdx = bot.indexOf('client.once("ready"');
+  const readyIdx = bot.indexOf('client?.once("ready"');
   assert.ok(readyIdx > -1, "no ready handler");
-  assert.ok(bot.indexOf("markReady()", readyIdx) - readyIdx < 100, "markReady must be inside the ready handler");
+  assert.ok(bot.indexOf('setSurface("discord", "ready")', readyIdx) - readyIdx < 100, "Discord readiness must be reported inside the ready handler");
+  // markReady is called from setSurface alone, once no surface is still not ready.
+  const calls = [...bot.matchAll(/(?<!function )\bmarkReady\(\)/g)].map((m) => m.index);
+  const setSurface = bot.indexOf("function setSurface(");
+  assert.ok(calls.length === 1 && calls[0] > setSurface && calls[0] - setSurface < 600, "markReady must be called only by setSurface");
 });
 
 console.log(`\n${pass} passed, ${fail} failed\n`);

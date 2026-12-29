@@ -41,7 +41,7 @@ function cli(file, args) {
   }
 }
 const freshState = () => join(mkdtempSync(join(tmpdir(), "signal-test-")), "schedules.json");
-const jobs = (f) => JSON.parse(readFileSync(f, "utf8"));
+const { bookedJobs: jobs } = require("./requests-helper");
 
 console.log("\nWho may start a run");
 
@@ -122,9 +122,9 @@ check("the run is told which of the two woke it", () => {
   assert.match(timedOut, /assume NOTHING/);
 });
 
-check("a re-armed look keeps waiting for the same signal", () => {
-  assert.match(buildWakePrompt(JOB, { carried: false }), /--wait-for dev-deploy-done/,
-    "a watch that drops its signal on the second look silently falls back to polling");
+check("a signal look is not handed a command to re-arm itself", () => {
+  assert.doesNotMatch(buildWakePrompt(JOB, { carried: false }), /--wait-for/,
+    "a scheduled check never books another, so its prompt carries no scheduling command");
 });
 
 console.log("\nThe timeout is not optional");
@@ -195,10 +195,10 @@ check("an unmatched signal is remembered, not an error", () => {
 });
 
 check("a released job is claimed, so tick and signal cannot double-fire it", () => {
-  assert.match(bot, /function claimWakeJob\(id\)[\s\S]{0,320}saveSchedules\(current\.filter/,
+  assert.match(bot, /function claimWakeJob\(wanted\)[\s\S]{0,320}changeSchedules\(scheduleScopeOf\(job\.channel\), \(jobs\) => jobs\.filter/,
     "claiming must read and write with no await between, or a deploy finishing on the minute reports twice");
   const fn = bot.slice(bot.indexOf("async function runWakeJob("), bot.indexOf("async function runScheduledJobs("));
-  assert.match(fn, /if \(!claimWakeJob\(job\.id\)\) return false;/);
+  assert.match(fn, /if \(!claimWakeJob\(job\)\) return false;/);
 });
 
 check("a signal is acknowledged when claimed, not when the run ends", () => {

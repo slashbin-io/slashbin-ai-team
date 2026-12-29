@@ -17,15 +17,25 @@
 require("dotenv").config();
 const { Client, GatewayIntentBits, Partials } = require("discord.js");
 const { spawn } = require("child_process");
-const { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } = require("fs");
+const { readFileSync, existsSync, readdirSync } = require("fs");
 const { join } = require("path");
 const summarizeCore = require("./lib/summarize-core");
+const { createChannelState } = require("./lib/channel-state");
+const { keepsLocal } = require("./lib/schedule-store");
+const { recordDir, recordProblem } = require("./lib/local-record");
+const { channelGroups } = require("./lib/private-channels");
 const { summarizerArgs } = require("./lib/permission-mode");
+const { resolveRuntime } = require("./lib/runtime");
+const { codexReleaseDir } = require("./lib/runtime/codex");
 
 // --- Config ---
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const CLAUDE_BIN = process.env.CLAUDE_BIN || "claude";
 const CLAUDE_CWD = process.env.CLAUDE_CWD || process.cwd();
+// The bot's own runtime, resolved the way bot.js resolves it: a Codex bot's
+// summaries are written by Codex too.
+const RUNTIME = resolveRuntime();
+if (RUNTIME.name === "codex") RUNTIME.releaseDir = codexReleaseDir(RUNTIME.bin);
 // Must resolve identically to bot.js. This used to hardcode .bot-history/, so
 // on any bot that sets BOT_HISTORY_DIR (both of ours do) `npm run summarize`
 // wrote summaries and checkpoints into a directory the bot never reads —
@@ -51,24 +61,27 @@ if (!DISCORD_TOKEN) {
   process.exit(1);
 }
 
+if (RUNTIME.problems.length) {
+  for (const problem of RUNTIME.problems) console.error(problem);
+  process.exit(1);
+}
+
 if (SUMMARIZE_CHANNELS.length === 0) {
   console.error("No channels to summarize. Set SUMMARIZE_CHANNELS or MONITOR_CHANNELS in .env");
   process.exit(1);
 }
 
-// --- Checkpoint tracking ---
-function loadCheckpoints() {
-  try {
-    return JSON.parse(readFileSync(CHECKPOINT_FILE, "utf8"));
-  } catch {
-    return {};
-  }
+const RECORD_PROBLEM = keepsLocal() ? recordProblem(recordDir(STATE_DIR), [CLAUDE_CWD, STATE_DIR, HISTORY_DIR]) : null;
+if (RECORD_PROBLEM) {
+  console.error(RECORD_PROBLEM);
+  process.exit(1);
 }
 
-function saveCheckpoints(checkpoints) {
-  mkdirSync(HISTORY_DIR, { recursive: true });
-  writeFileSync(CHECKPOINT_FILE, JSON.stringify(checkpoints, null, 2));
-}
+// --- Checkpoint tracking ---
+// The checkpoints live in the company record (or in the bot's record folder without one, lib/local-record.js), shared with the bot's own summarizer
+// (lib/channel-state.js); the old local file is read once to seed the record. This
+// script needs the same record settings as the bot (run it under the bot's secrets).
+const channelState = createChannelState({ bot: process.env.BOT_NAME || "bot", stateDir: STATE_DIR, legacyCheckpointFile: CHECKPOINT_FILE });
 
 // --- Discord message fetching ---
 // Fetches all messages after a given snowflake ID, paginating as needed
@@ -129,7 +142,8 @@ function summarizeWithClaude(channelName, date, messages) {
     date,
     claudeBin: CLAUDE_BIN,
     cwd: CLAUDE_CWD,
-    model: process.env.SUMMARIZE_MODEL || process.env.CLAUDE_MODEL,
+    model: RUNTIME.summaryModel,
+    runtime: RUNTIME,
     timeoutMs: Number.parseInt(process.env.SUMMARIZE_TIMEOUT_MS, 10) > 0
       ? Number.parseInt(process.env.SUMMARIZE_TIMEOUT_MS, 10)
       : 120000,
@@ -148,9 +162,12 @@ function summarizeWithClaude(channelName, date, messages) {
 // overwriting destroyed a whole day of summaries every time the summarizer ran,
 // because the checkpoint means each run only covers messages since the last one.
 // (Fourth place this logic is duplicated. See slashbin-ai-team#44.)
+// The stamp is the channel's memory scope (BOT_CHANNEL_GROUPS): its group's key
+// when it is in one, else its own id, as before.
+const CHANNEL_GROUPS = channelGroups(process.env.BOT_CHANNEL_GROUPS);
 function writeSummary(channelName, date, messageCount, summary, channelId = null) {
   return summarizeCore.writeSummary({
-    historyDir: HISTORY_DIR, channelName, date, messageCount, summary, channelId,
+    historyDir: HISTORY_DIR, channelName, date, messageCount, summary, channelId: channelId ? CHANNEL_GROUPS.scopeOf(channelId) : channelId,
     kind: "channel-day", timezone: process.env.BOT_TIMEZONE,
   });
 }
@@ -175,7 +192,13 @@ async function main() {
   await client.login(DISCORD_TOKEN);
   console.log(`Logged in as ${client.user.tag}\n`);
 
-  const checkpoints = loadCheckpoints();
+  // A checkpoint that cannot be read is not an empty one: summarizing from the start would write every day twice.
+  if (!channelState.configured || !(await channelState.loadMarks())) {
+    console.error("The checkpoints could not be read (company record settings are all or none: is one missing for this bot?). Nothing was summarized.");
+    client.destroy();
+    process.exit(1);
+  }
+  const checkpoints = channelState.marksNow();
   let totalMessages = 0;
   let totalSummaries = 0;
 
@@ -225,7 +248,7 @@ async function main() {
       checkpoints[channelId] = lastMessage.id;
 
       if (!DRY_RUN) {
-        saveCheckpoints(checkpoints);
+        if (!(await channelState.setMark(channelId, lastMessage.id))) console.error("  Checkpoint not saved to the company record; the next run will summarize this batch again.");
       }
 
       console.log(`  Checkpoint updated: ${lastMessage.id}\n`);

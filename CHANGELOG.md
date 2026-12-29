@@ -1,9 +1,400 @@
 # Changelog
 
+[README](README.md) · [All documentation](README.md#documentation-table-of-contents)
+
+## Contents
+
+- [[Unreleased]](#unreleased)
+- [[3.0.0] — 2026-12-29](#300--2026-12-29)
+- [[2.9.0] — 2026-10-14](#290--2026-10-14)
+- [[2.8.0] — 2026-10-09](#280--2026-10-09)
+- [[2.7.0] — 2026-10-08](#270--2026-10-08)
+- [[2.6.0] — 2026-10-02](#260--2026-10-02)
+- [[2.5.1] — 2026-08-31](#251--2026-08-31)
+- [[2.5.0] — 2026-08-30](#250--2026-08-30)
+- [[2.4.0] — 2026-08-18](#240--2026-08-18)
+- [[2.3.0] — 2026-08-18](#230--2026-08-18)
+- [[2.2.1] — 2026-08-18](#221--2026-08-18)
+- [[2.2.0] — 2026-08-17](#220--2026-08-17)
+- [[2.1.1] — 2026-08-12](#211--2026-08-12)
+- [[2.1.0] — 2026-08-12](#210--2026-08-12)
+- [[2.0.0] — 2026-08-09](#200--2026-08-09)
+- [[1.1.1] — 2026-05-20](#111--2026-05-20)
+
 All notable changes to this project are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [3.0.0] — 2026-12-29
+
+Upgrading from 2.8: read [UPGRADING.md](UPGRADING.md#28x--300) first.
+
+### Fixed
+- **A draft a `Stop` hook refused is no longer posted** (`handleStreamEvent`, with `REPLY_FINAL_TEXT_ONLY` on, and in every card answer). The reader got the refused draft and its correction in one message
+- **A chat message refused by a usage limit is answered in plain words** (`refusalReply`, `lib/refusal.js`). The reply was `Error: Claude exited with code 1`, and on a resumed session it added that work had started and to send `/fresh`; both read as a crash. It now says the limit was reached and when it lifts. The session is kept.
+
+### Added
+- **A `bypass` bot with no confinement says at start that its commands can change its own schedules and checkpoints**, and that `BOT_CONFINE=true` prevents it. It is not refused: 2.8 had the same exposure.
+- **A production grant that failed to record says so on the card** (`lib/grant-answer.js`). When recording the operator's yes fails, one note goes where he wrote it (his yes is not recorded, the error, retried every poll, how to grant by hand), marked so it posts once per comment; the origin card no longer answers it with the held note.
+- **A routine's card can be answered by a command, with no model run** (`PAPERCLIP_ROUTINE_RUNNER`, `lib/routine-runner.js`). A card a routine opened, with no comment on it yet, is handed to the command first: exit 0 and its output is the card's answer, exit 3 and the model is started, anything else is logged and the model is started. Unset, nothing changes. A routine whose card only says "run this job and post the result" cost a full model session each time it fired.
+- **Confinement** (`BOT_CONFINE=true`, `lib/confine.js`): every agent process a bot starts runs inside bubblewrap, seeing only its working directory, its own memory and a home of its own. Holds for the agent's file tools as well as its shell. A host without bubblewrap refuses the bot rather than running it open.
+- **Private channels** (`BOT_PRIVATE_CHANNELS=true`, `lib/private-channels.js`): each channel's buffer, uploads, schedules, sessions and summaries live in its own folder, and a run is given only its channel's. Requires confinement and the bot's records outside `CLAUDE_CWD`. A channel's folder is read-only to its runs except `home/` and `jobs/`; a file a reply hands back is sent only if the run itself could read it; scheduled jobs are matched by id and channel; runs never hold the bot's Discord login or bridge token, and the bridge opens only with `BRIDGE_TOKEN`.
+- Job-history rows name the channel the job ran for.
+- **Channel groups** (`BOT_CHANNEL_GROUPS`, `channelGroups` in `lib/private-channels.js`): with private channels, named channels share one memory scope (`group_<name>`): one buffer, one set of summaries and scheduled jobs, one confined folder. `memoryScope` is now the only place a channel becomes a scope. Summaries are stamped with the scope. Unset, every channel is its own scope, as before.
+
+### Changed
+- **No company record is needed** (`lib/local-record.js`). An install that sets none of the three record settings keeps its schedules, seen channels, checkpoints and board state on its own machine, with the same compare-and-set. They are kept in `BOT_RECORD_DIR` (default `~/.local/state/slashbin-ai-team/<state root name>-<hash>`), never inside a folder an agent run can write: the bot refuses to start there, and a run's edit tools are denied it. An unconfined run with a shell can still write anything the host user can; `BOT_CONFINE=true` is the fence for that. The `schedules.json` an older version kept is imported once at the first start and not read again; a damaged one, or one that is not a list of jobs, is refused, not read as empty. **Upgrading bots that share one state folder:** each bot now has its own list and each imports the shared file, so remove from each bot the jobs that are not its own. Setting only some of the three is refused.
+- **The schedules list lives in the company record's keyed state, not in a local file** (`lib/schedule-store.js`, `lib/schedule-requests.js`, `scripts/import-schedules.mjs`). One key per bot (`schedules/<bot>`), or per channel folder in private mode. The bot is the only writer and saves with compare-and-set: on a version conflict it re-reads and re-applies its change, so nothing is overwritten blindly. A run books or removes a job by leaving a request that the bot applies when the reply ends (a run holds no write credential). Used when `COMPANY_RECORD_BASE_URL`, `COMPANY_RECORD_READ_TOKEN` and `SLASHBIN_STATE_SIGNING_KEY__TEAM_BOT` are all set; without them see "No company record is needed" above. Move an existing file in once with `node scripts/import-schedules.mjs`; it prints `exists` for a key already there. `saveChannelSchedules` is gone.
+- **The summarizer's seen channels and checkpoints live in the company record's keyed state, not in local files** (`lib/keyed-doc.js`, `lib/channel-state.js`). Keys `state/<bot>/seen-channels` and `state/<bot>/checkpoints`, same client, signing key and compare-and-set as the schedules list. The bot and `summarize.js` now share one checkpoint, and a checkpoint only moves forward. When the record cannot be read the summarizer skips that cycle instead of reading it as empty and re-summarizing days that already have summaries. An existing `seen-channels.json` / `.checkpoints.json` is read once to seed the record. `summarize.js` run by hand needs the same record settings and `BOT_STATE_DIR` as the bot.
+
+- **A Paperclip routine's card no longer waits behind a long card.** Board
+  cards are still worked one at a time, and the poll timer no longer waits for
+  that card to end. Cards a routine opened (`originKind` `routine_execution`,
+  read with the board's own filter) are worked in a lane of their own, up to two
+  at once, picked up on the next poll whatever the serial lane is doing. A card
+  is held while a handler has it, so no card is handled twice. A daily
+  routine's 8:00 card was 25 minutes late behind a decomposition card.
+
+### Added
+
+- **An ask only a person can decide reaches them on Discord, and a bare "yes"
+  answers it.** A seat that concludes a decision is only the board operator's
+  makes it with `process.escalate` with its person-ask operation, which opens one card for
+  that person and blocks the seat's card on it. Nothing told him (the policy
+  reports no notification): a card waited "for a yes" for days, 2026-10-21.
+  The poller now notices a held card whose latest hop is that request with the
+  person's card still open, and the bot posts one message to the board's
+  escalation channel (else its prompt channel): the decision, what a yes will
+  do (the seat's recommendation), and a card link. The message is bound to the
+  card in `owner-asks.json` in the state folder, keyed by board and the person's
+  card, so a re-wake or a restart posts nothing twice (a crash between the
+  binding and the post retries the post: at least once, never lost).
+  A human message in that channel that is a Discord reply to a bound ask, or a
+  bare yes or no (yes, y, yep, proceed, go, go ahead, approved, do it, ship it;
+  no, n, hold, don't) while exactly one ask is open there, answers it: the
+  answer is relayed onto the seat's card as its newest ask, the person's card
+  is closed, the seat's card goes back to todo so a run opens, and the bot
+  reacts and replies. A bare yes with several asks open names them and asks
+  which; it never guesses. `stop` is still a stop. `record_answer` is not used:
+  it copies only a comment the board operator wrote on his own card with his
+  own login, which a seat's key cannot produce.
+- **A reply carries the words it replies to.** Any message that is a Discord
+  reply now reaches the model with the replied-to message's text (and, for a
+  bound ask, its card and what a yes does), not only its attachments. A fresh
+  session handed a bare "yes" asked "What are you saying yes to?".
+- **A mirrored task's prompt says its hold is the source's.** A run on a task
+  matching `PAPERCLIP_EXTERNAL_WRITER` is told that only the source system
+  releases its hold: never a comment on the card, and never the hold's
+  condition looking met. It releases the hold in the source when that is its to
+  do, or says what does and ends `PAPERCLIP-OUTCOME: blocked`. A run that read
+  the condition as met answered "the hold is cleared", changed nothing, and
+  recorded no outcome, until the board's own recovery gave up.
+- **A board run reads its card from the prompt.** The task prompt carries a
+  "Card now" block (status, assignee, creator, reviewer, unblock owner and
+  action, blockers, and the run's own heartbeat run ID) read from the card the bridge just fetched; the board key
+  stays withheld, and `process.work_state` reads process state, not card
+  fields. The unchanged-hold note no longer re-quotes an earlier answer that
+  said the run could not read the card; it states the card is blocked.
+- **A plain block on a card another agent created goes to that agent.** The
+  board's blocked-owner re-wake fires at the owner who holds the card; each
+  answer re-blocked it and restarted the clock, so the bot woke itself every
+  window. A plain `blocked` answer (no named wait or person; not escalated,
+  mirrored or in review) now hands the card to the agent that created it in the
+  same write, the bot staying the unblock owner (the board takes no other). A
+  card blocked earlier is handed over on its next wake. A card the bot created
+  itself, or whose creator is no seat, is unchanged. The prompt's card block is
+  read after the bridge's own transitions, not before.
+
+- **A hold that waits on a person ends with that person.** `PAPERCLIP-OUTCOME:
+  blocked on <Name>` hands the task to the named board user, still blocked, in
+  the run's own write, as its assignee; the bot stays the unblock owner, since
+  the board refuses an agent naming anyone else, and the unblock note names them. A name the board does
+  not have keeps the task with the bot, blocked, and the comment says so.
+- **Paperclip escalations are worked, and can be handed up a chain.** A blocked
+  card assigned to the bot that carries one of `PAPERCLIP_ESCALATION_LABELS`
+  (default `Needs EM ruling`) is worked instead of refused, and stays blocked:
+  the wake's checkout is put back, and the run is told it is an escalation and
+  what is its to decide (`PAPERCLIP_ESCALATION_AUTHORITY`). It resolves it, or
+  ends `PAPERCLIP-OUTCOME: escalate` and the card is reassigned, inside its
+  run, to `PAPERCLIP_ESCALATE_TO` (`agent:<seat>` or `user:<id>|Name`); a
+  person is also pinged once in `PAPERCLIP_ESCALATION_CHANNEL` with
+  `PAPERCLIP_ESCALATION_MENTION`. Each setting has a per-board key in
+  `PAPERCLIP_EXTRA_BOARDS`. An escalation runs once per hand-off or comment;
+  a re-wake on an unchanged card is left blocked and quiet.
+- **A resolved escalation unwinds back down its chain, still blocked.** The
+  chain is read from the card's assignment records since it last went
+  blocked. A bot that resolves hands the card back, inside its run, to whoever
+  handed it up — or to `PAPERCLIP_ESCALATION_RETURN_TO` (per board,
+  `escalationReturnTo`), for the bottom bot that returns it to the seat that
+  first raised it. A person resolves by commenting and reassigning down; the
+  bot is told the card came back with a resolution. `PAPERCLIP-OUTCOME:
+  blocked` keeps a card the bot can neither resolve nor escalate.
+- **Only the person asked can answer an ask, wherever it was announced.** The ids
+  come from `PAPERCLIP_ESCALATION_MENTION` (else the single `ALLOWED_USERS`
+  entry) and are fixed on the ask; another allowlisted user's yes or reply
+  changes nothing, and an accepted answer records who gave it, on the ask and in
+  the card comment. That person's bare yes/no, or reply to the announcement, is
+  admitted in the announcement channel even when it is not monitored and the
+  message has no mention. A reply routed to a connected agent now carries the
+  replied-to words and the ask's context, and an announcement that failed is
+  retried every five minutes instead of never.
+
+
+### Changed
+
+- **A re-wake note never buries a held answer.** The note on an unchanged ask
+  now repeats the answer's first line and who the task waits on, in place of
+  "This was answered above. Add a comment with anything new". Earlier notes are
+  no longer deleted: the board lists a deleted comment as a blank one, which
+  read as the bot posting an empty reply. A blank answer is posted as the
+  fallback reply, never empty.
+- **Run environment.** `BOT_RUN_ENV` takes exact names only. A selected
+  variable is hidden from Codex commands unless it has a non-credential name
+  and its whole value is one absolute path. MCP command lines may expand only
+  variables the run can read. Short withheld credentials, a `BOT_SETTINGS` env
+  block on a board-running bot, and a cut shell policy now refuse startup.
+- **Board decisions are read structurally.** A status, holder or waits change,
+  by its credited writer, decides who holds a card, so no comment text does,
+  and an interrupted escalation is not resumed over someone's newer decision.
+- **The Paperclip poller re-reads the card before it acts.** It reads the card
+  again before running the model and before every return, hand-on or unlink,
+  resumes a wait only when every linked task reads done on a fresh read, and
+  treats a hand-back as a new ask.
+
+### Fixed
+
+- **An owner ask names the reserved decision it is.** The `process.escalate` router refuses an ask that names no decision reserved for the owner, and the connector sent none, so every ask was refused and fell back to a hand-up. The outcome line is now `PAPERCLIP-OUTCOME: ask <the reserved decision>` and the connector sends it as `reserved`. An `ask` that names none, and a `PAPERCLIP_RESOLVE_OWN` look that ends in a plain block, is handed up at once: the code no longer makes an owner ask of its own. An accepted ask is announced in the wake that made it, on a first answer or ruling too, not on the next poll.
+- **A `return` answer on a requester-accepts board goes to the requester's review (#120).** A seat that ended its answer `PAPERCLIP-OUTCOME: return` on a task it did not create was handed up the chain; it now goes to the task creator's review, the same as a finished answer.
+- **A hold the settle sweep already closed is cleared too (#118).** The lost-run self-clear read the hold from `/recovery-actions` `.active`, which is null once the sweep settles it, though the card stays held. It now reads the card's `executionBlocker` and settles it under the owed run; a cancelled run, whose writes the board refuses, is logged as needing the board and left alone.
+- **A dependency that reopens just before a resume runs keeps the wait.** Every run that resumes or goes on because its dependencies finished (a resumed wait, an escalation's resume, going on from a block on tasks already done, and an interrupted going-on run again) reads each dependency afresh immediately before the model is invoked (`depsGate`). One not done, unknown or unreadable, and nothing runs: the card's status, links and unblock step stay as they were, and the run ends as an unfinished-dependency recheck does. The prompt's "now done" note is made from that same read. The resume's close or hand-off checks the dependencies again, and when one is open it puts the card back to blocked on that dependency instead, so the ask finishes once it is done again.
+- **No routing past a change made while the answer was worked.** Every routing write (blocked, return, transfer, review, a rewrite of what the card waits on, an escalation's hand-on) now compares a fresh read with the card the answer was built on, including after a restart; a changed card gets the answer as a comment only, and a saved answer with no record of its card never routes.
+- **A note or a done close no longer routes from a card it read itself.** Every routing write, a quiet re-wake's note included, is checked against the snapshot the answer was produced from (the wake's own read for a note, the saved card for an answer); a saved card missing its record mark or its run ids routes nothing and the answer is said as a comment only.
+- **Every routing write passes one gate (`routeGate`).** A quiet wake's put-back block, the fallback block after a refused hand-back or hand-off, `keepBlocked`, links and unlinks, closes, a resume and a put-back of a person's status all read the card again just before writing and compare it with the producing snapshot; any change by anyone but this attempt's own runs, a newer ask included, leaves the card as it is and posts the comment only. A source scan keeps any other routing write out.
+- **A resume reads the card last, and keeps its wait when a dependency reopens.** Before a resumed run and before its close or hand-off, every dependency is read first and the card after them, so a follow-up, cancel or hand-off that lands during a dependency read stops it. A close or hand-off refused because a dependency reopened puts the card back to blocked on it in the same write, and the ask stays owed, so it finishes when the dependency is done again. A restart before a resume's worker launched, an interrupted resume run again, and a restart inside a going-on's pre-run checks all pass the same dependency check; an unstarted going-on is run on the next wake, never dropped. The refusal is saved in the state file before the write that keeps the wait goes out, so a restart after that write, on the same run or a later wake, keeps the wait and answers once when the dependency is done. Every worker launch — the first, a claim mid-launch at a restart, and the relaunch of one that never started — passes the same preflight first, and a refused launch runs nothing. A continuation after an escalation ruling runs under its own attempt id, so a restart follows it rather than running it again.
+- **A card another run changed is not acted on.** Only this attempt's own runs count as its own (by run id, not seat); a comment or notice landing during the pre-run read is seen; a saved answer is checked against the card it was built from after a restart; a dependency rewrite and a fallback hand-up re-read the card immediately before writing.
+- **A harness policy setting set to a hidden server value now refuses the run configuration.** With `BOT_RUN_ENV` set, a policy setting such as `BOT_MAIL_SUBJECT_PREFIX` holding exactly the value of a hidden MCP server variable was accepted when that value was under 6 characters or a single path. It is refused whatever its length or shape; the diagnostic names the variables, never the value.
+- **An operating basic or a harness-published setting set to a hidden server value now refuses too.** `TERM`, `TZ`, `XDG_*` and `CLAUDE_PLUGIN_ROOT` equal to the whole value of a hidden MCP server variable of another name are refused at any length or path shape, on a Codex bypass session and parity run alike.
+- A blocked answer on a card in a review stage no longer loops. The board takes
+  the reviewer's write as changes requested, moves the card itself, and refuses
+  the block's unblock note (HTTP 422); the same write was retried every tick.
+  The answer now goes as a comment and the board's review keeps the status.
+- A held card's note is no longer repeated on each of Paperclip's re-wakes of
+  an unchanged card.
+- A person's move of a card stays the decision when the bot blocks the card
+  after it. The bot's own write no longer reads as the newest decision over
+  someone else's; the stop it put on the card is still its own to lift.
+- The bot no longer works a card that changed after it read it. Before the
+  model runs, and before every hand-on, return, unlink or rewrite of a card's
+  waits, the card's status, holder, labels, title, description and newest
+  comment are compared with what the run was built on: a recovery block by
+  the board, a comment from the bot's own seat or the board, or an edit
+  during a wait-less look stops the act and leaves the card for its next
+  wake. An escalation whose labels change while it is worked is worked again
+  before it is handed on.
+- An escalation blocked on several tasks resumes only when every one it
+  named reads done, including one the board does not have and one that was
+  already done when it answered and reopened since, across restarts.
+
+### Changed
+
+- **Breaking: which board wakes start the model is the operator's to set, and
+  the defaults are quiet.** See [Model-work triggers](docs/model-work-triggers.md).
+  - `PAPERCLIP_INTAKE` lists the card statuses a new ask starts the model in.
+    The default is every status but `backlog`. A card outside the list gets one
+    note, is put back in its status, and no model run. `all` keeps 2.x.
+  - `PAPERCLIP_REWAKE` replaces the fixed limit of re-looks at an ask answered
+    as waiting. The default is `off`: each such wake gets the mechanical note.
+    `N` allows up to `N` looks, the last told to escalate. `4` keeps 2.x.
+  - An unreadable value in either turns the board connector off.
+
+### Added
+
+- The effective trigger settings are logged at start, and each wake that does
+  not start the model logs the setting that decided it. A wake that starts it
+  logs why.
+
+## [2.9.0] — 2026-10-14
+
+### Added
+
+- **A bot can listen on Paperclip alone, with Discord off.** Discord and
+  Paperclip are peer surfaces, and `BOT_SURFACES` declares which a bot is on:
+  unset, the configuration decides (#89): Discord when there is a
+  `DISCORD_TOKEN`, plus any usable board it is given; `paperclip` declares the
+  board alone. A bot with a board and no `DISCORD_TOKEN` is Paperclip-only
+  without declaring it, and its connector must then come up or it exits 78. A
+  declared surface is a prerequisite:
+  `BOT_SURFACES=paperclip` without the Paperclip connector enabled (a board,
+  and its connector on) exits 78, saying the Paperclip connector must be
+  enabled first, and `doctor` / `doctor:fleet` fail it the same way. A bot with
+  neither a `DISCORD_TOKEN` nor a usable board exits 78, naming both, rather
+  than come up deaf and report ready. A Paperclip-only bot logs `Discord off — Paperclip-only` and
+  never builds or logs in a Discord client; a scheduled job
+  (which posts to a Discord channel) is refused when it is loaded, with a log
+  line, and kept in its file; the background summarizer is off.
+  Readiness is per surface: the ready marker is written once Discord is ready
+  (if on) and each board's first poll has succeeded (if on), each board is
+  polled once at startup rather than after the first interval, and
+  `doctor:fleet` reports each surface (`Discord: off · board paperclip:
+  ready`). A bot on both surfaces is now
+  ready only once its board has answered a poll too.
+
+- **One bot can answer on more than one Paperclip board.** `PAPERCLIP_EXTRA_BOARDS`
+  lists the others as `{ id, url, keyEnv, promptChannel }`, so an agent seated
+  in two companies is answered by the same bot, with each board's replies
+  shaped by the channel whose audience matches its readers. Each board gets its
+  own poller, state file and task sessions; the first board keeps its existing
+  names, so nothing it answered is asked again. `keyEnv` names the variable
+  holding that board's key, which is kept from Claude like `PAPERCLIP_API_KEY`.
+  A broken entry is logged and skipped, and the same board listed twice is
+  refused, since two pollers would race for its runs.
+
+### Fixed
+
+- **An answer owed by a run Paperclip cancelled waits for the task's next
+  run.** When a person blocked a task and stopped the bot mid-run, Paperclip
+  cancelled the run, and the bot retried the fallback under it every poll,
+  refused each time (403 `agent_run_cancelled`, SLA-1337). A cancelled run is
+  now never written under; the owed answer goes out under the task's next run.
+- **A run Paperclip loses after a resume, or a replacement run it loses
+  too, is recovered like any other.** The wake that resumes a task checks it
+  out with no record, so the bot's earlier block used to outrank Paperclip's
+  settlement of the run it then lost: the card stayed blocked with no note and
+  no new run. A stop that was no one's choice no longer hides a newer one.
+- **A change to what a task waits on never reruns an answered ask.** An ask
+  used to be saved under a key that also named the finished waits it came back
+  from, so any later change to the waits gave it a new key and ran it again.
+  The key is now the ask alone. A blocked answer records the wait it is in, as
+  the run that wrote it, at the moment it is written; the ask resumes from that
+  wait once, when its tasks are done or someone moves the card on, and the
+  resume's own answer ends it. An answer that is not blocked is final. State
+  saved under the old keys reads back as the asks they name.
+  A saved answer whose post is retried is found delivered only in a comment
+  made after its attempt started, so the same words from the wait before are
+  not taken for it. Asks posted together each keep their own outcome: an
+  older ask finished but never posted used to take a newer ask's blocked
+  status, and ran again when that wait was done. A blocked answer that was
+  posted as a comment only stopped nothing, so it resumes on its waits or a
+  move made after it, not on a card left open. Going on at once with work
+  whose waits were already done is an attempt like any other: a bot that dies
+  in it runs it once more, told so, when allowed, or posts the fallback —
+  it used to post the earlier answer and leave the card blocked on nothing.
+- **A person who blocks a task just as the bot closes it blocked keeps the
+  hold.** The close lands as the same status reasserted, and used to count as
+  the bot's own block, so the task resumed when its wait finished. The hold
+  now stays the person's; their waits are put back, and their note, which
+  Paperclip lets no agent write back, is quoted in a comment.
+- **No bot write overwrites a person's newer change to a task.** Every status
+  or blocker write the bot makes — a close, a hold put back, a follow-up —
+  now reads the task's record first. If a person changed its status or what
+  it waits on after the board the bot decided from, their version stands and
+  the bot comments instead. A person who re-blocked a task on something new
+  while the bot was putting back their earlier hold used to get the old waits
+  back; a person who moved a card on while the bot answered, or as it closed,
+  had it closed done over them. The record is read before the task, and the
+  check made after the close's waits are looked up, so a change between the
+  reads or during the lookups is seen; a change to what the task waits on
+  that lands as it closes is put back after. A wake on an ask already answered
+  closes it as that answer left it, decided from the board as the answer was:
+  a person who moved the card to review while the bot answered used to have
+  it closed done by the next wake. An ask answered blocked keeps its card
+  blocked through those wakes — Paperclip's checkout used to leave it in
+  progress, where the finished part of its wait was never cut from the card. If
+  the last of its waits finishes during that wake, nothing is written and the
+  ask resumes on the next poll. A move a person makes on a blocked card counts
+  from the blocked answer itself, so a note the bot posts after it no longer
+  hides the move and the ask still resumes. A wait is looked up once per post: a
+  task that reopened between two looks used to leave the card blocked on
+  nothing. The board the bot decides from also keeps the entries it saw at its
+  newest time, so a person's change recorded in that same millisecond counts
+  as newer and stands — and so does every write the bot makes after one of its
+  own, a hold put back or a status restored, judged from the board as that
+  write was recorded. A blocked ask resumes when the card is reopened after the
+  answer itself, even in its millisecond, never after a note the bot posted
+  since.
+- **An answer whose post failed is still posted when a person stops the card
+  with a comment.** The comment is a newer ask, and a stopped card takes no
+  new work: the retry used to post only the "stopped by someone else" note,
+  and the answer already made was never delivered. It goes out now as a
+  comment only, and the card stays as the person set it.
+- **A card the Foreman blocks and hands to the bot is worked.** The Foreman's
+  sync writes with a board user's key, so its escalation (blocked, assigned to
+  the EM) read as a person's stop: the bot posted the "stopped by someone else"
+  note on each wake and Paperclip escalated the retries. On a mirrored card, a
+  stop whose write also assigns the card to the bot is now that hand-off; a
+  person's stop that does not hand it over still holds.
+- **A board run never keeps a Discord or bridge credential under another
+  name.** Bots started from one shared environment hold every bot's token
+  under its own name (`EM_DISCORD_TOKEN`, `PO_DISCORD_TOKEN`, `DISCORD_BOT_KEY`…);
+  every board run, parity included, now withholds any variable named as one,
+  and any variable carrying one's value.
+- **A parity board run's commands get no Paperclip key under another name.**
+  The same shared environment holds every bot's board keys, the board sync's
+  admin key among them; a parity run now withholds each, and any variable
+  carrying one's value. The connector's own key still reaches a Codex MCP
+  server that names it.
+- **A run Paperclip gave up on takes no new ask.** When a newer ask came in
+  after the attempt a gone run still owes, that attempt is posted as a comment
+  only, and the newer ask waits for a live run of its own.
+- **A mirrored task answered blocked is not run again on every wake.** Its card
+  never moves for the answer, so only a status move recorded after the answer
+  brings the ask back.
+- **A wait that finishes while the bot answers does not turn the ask into a new
+  one.** The answer still closes the card, and the wake for the finished wait
+  finds the ask answered rather than running it again.
+- **Paperclip settling a lost run does not lift a person's hold.** On a task
+  already stopped, its blocked settlement is not a decision of its own: the
+  earlier stop stands, a person's included, for own and mirrored tasks.
+- **An answered blocked ask is not run again when a close clears done links.**
+  The same unchanged ask, keyed without the suffix those links gave it, is
+  still the ask already answered, across a restart too.
+- **A board session made under other access is not resumed.** Each stored board
+  session records the access it was made with (run kind, board policy,
+  permission mode, the bot's settings, and its tools, allow and deny rules);
+  after any change the next ask starts fresh, on both runtimes.
+- **A Codex session's MCP servers keep the Paperclip keys their config names.**
+  The connector keys (`PAPERCLIP_API_KEY` and each extra board's) were removed
+  after the servers' environment was set, so a server that named one ran
+  without it. They now reach that server, in Discord and parity board runs,
+  and are still excluded from every command the model runs.
+- **Credential files under the folders the bot's settings open to reading are
+  denied to a board run**, as those under the working directory already were.
+- **A blocked answer is never left waiting on tasks already done.** When the last
+  task it named finishes just before the block is posted, or before a saved
+  answer's post is retried, nothing is written: the work goes on once, told what
+  the answer said so nothing done is done again, and the card closes from the
+  result. A person's stop still holds it.
+- **A person's stop holds a mirrored task too.** A task another writer owns is
+  no longer worked after a person blocks or cancels it; a block its own writer
+  sets for the bot to clear is still worked.
+- **A parity board run's MCP servers never put back the Discord credentials.**
+  A Codex server env entry naming a withheld variable, or carrying its value
+  under another name, is left out of that run.
+- **A Paperclip card stays true after handoffs, lost runs and restarts.** A
+  task that waits on others is blocked by exactly the tasks it names, its wait
+  is trimmed as each one finishes, and when the last is done the same card
+  resumes, says which task it waited on, and closes done under the run it came
+  on; a task blocked on work that is already done goes on at once. A run the
+  board lost keeps working: the card gets a note, the bot opens a new run on
+  it, and the one answer closes it there, with no second launch. A blocked
+  answer is not taken as finished — a person moving the card on asks it
+  again — and the newest answer decides the card's status. A person's blocked
+  or cancelled stands — the bot writes no status over it, does not resume or
+  rerun a task a person holds, and a mirrored card gets only the answer as a
+  comment. Paperclip takes nothing under a run a person cancelled, so that
+  answer waits for the task's next run.
+- **Board runs cannot read secret files the scan did not reach.** Folders past
+  the scan's budget (`node_modules` is scanned last) are denied rather than
+  left readable.
+- **Codex MCP servers from two configs no longer overwrite each other's
+  keys.** A server whose variable another already set differently is skipped.
+- **A restricted Codex run's commands cannot read the bot's keys.** Board
+  runs, summaries and restricted sessions run commands with only the core
+  environment (HOME, PATH, USER…), so `MCP_CONFIG` or `DATABASE_URL` cannot be
+  printed into a reply.
 
 ## [2.8.0] — 2026-10-09
 

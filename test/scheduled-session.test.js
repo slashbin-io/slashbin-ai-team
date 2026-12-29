@@ -30,7 +30,7 @@ function check(name, fn) {
 console.log("\nScheduled jobs run outside the channel conversation");
 
 check("the scheduler asks for an ephemeral run", () => {
-  const call = /await runClaude\(job\.prompt[^;]*\);/.exec(bot);
+  const call = /await runClaude\((?:withActionableOnly\()?job\.prompt[^;]*\);/.exec(bot);
   assert.ok(call, "the scheduler's runClaude call moved or changed shape");
   assert.match(call[0], /ephemeral:\s*true/,
     "a scheduled job must opt out of the channel session, or it pins that session open forever");
@@ -67,7 +67,7 @@ console.log("\nConversations must NOT become stateless");
 check("the human message path keeps its session", () => {
   // The fix must not be applied globally. A conversation that resumes nothing
   // loses continuity between messages, which is the whole point of the session.
-  const call = /const responseText = await runClaude\(prompt, msg\.channel\.id[^;]*\);/.exec(bot);
+  const call = /(?:const|let) responseText = await runClaude\((?:prompt|runPrompt), msg\.channel\.id[^;]*\);/.exec(bot);
   assert.ok(call, "the message-handler runClaude call moved or changed shape");
   assert.doesNotMatch(call[0], /ephemeral/,
     "a human message must resume the channel session");
@@ -100,7 +100,7 @@ check("a recurring job can never carry it", () => {
   // "wake jobs" and not as a flag any job could set.
   const fn = bot.slice(bot.indexOf("async function runWakeJob("));
   assert.ok(fn.length > 0, "runWakeJob is gone — the wake path moved or was removed");
-  const cron = /await runClaude\(job\.prompt[^;]*\);/.exec(bot);
+  const cron = /await runClaude\((?:withActionableOnly\()?job\.prompt[^;]*\);/.exec(bot);
   assert.match(cron[0], /ephemeral:\s*true/, "the cron path must remain unconditionally ephemeral");
 });
 
@@ -131,7 +131,7 @@ check("the job is claimed BEFORE it runs, not after", () => {
   // it. Claiming afterwards would leave a window where a restart re-fires it —
   // and would let the minute tick and an early signal both fire the same job.
   const fn = bot.slice(bot.indexOf("async function runWakeJob("), bot.indexOf("async function runScheduledJobs("));
-  const claimedAt = fn.indexOf("if (!claimWakeJob(job.id)) return false;");
+  const claimedAt = fn.indexOf("if (!claimWakeJob(job)) return false;");
   const ranAt = fn.indexOf("await runClaude(");
   assert.ok(claimedAt > -1, "the pre-run claim moved or changed shape");
   assert.ok(claimedAt < ranAt, "a wake job must be claimed before its run starts, or a crash re-fires it");
@@ -143,10 +143,10 @@ check("a tick never saves a stale copy of the schedules file", () => {
   // would silently delete the follow-up the run just scheduled.
   const fn = bot.slice(bot.indexOf("async function runScheduledJobs("));
   const body = fn.slice(0, fn.indexOf("\n}\n"));
-  assert.doesNotMatch(body, /saveSchedules\(/,
-    "the scheduler loop writes the file directly — it must go through the reload-first helpers");
-  assert.match(bot, /function removeScheduledJob\(id\) \{\s*saveSchedules\(loadSchedules\(\)/,
-    "removeScheduledJob must re-read the file before writing it");
+  assert.doesNotMatch(body, /changeSchedules\(|scheduleStore\.mutate\(/,
+    "the scheduler loop changes the list directly — it must go through the helpers that apply a change to the current list");
+  assert.match(bot, /function removeScheduledJob\(job\) \{\s*changeSchedules\(scheduleScopeOf\(job\.channel\), \(jobs\) => jobs\.filter/,
+    "removeScheduledJob must remove from the current list, never replace it with a stale copy");
 });
 
 const total = 14;

@@ -27,12 +27,19 @@ It lands only the files this bot may land (the host sets which), and only files
 you name. It refuses, and pushes nothing, when:
 
 - a file is outside the paths you may land: your instructions are not yours to change
-- a file has no change
-- the checkout holds someone else's commit that is not pushed yet
+- a file has no change, or already matches the upstream
+- the checkout holds someone else's unpushed commit that changed one of your
+  files, or the upstream changed one of your files since that commit, unless
+  the upstream still holds exactly what this checkout last landed there (their
+  commit is otherwise left alone and never published: your files still land)
+- an edit was made in this checkout while landing: nothing is pushed
 - the push is rejected: nothing was committed and your edit stays on disk
 
 A refusal says why. Do not try another way to commit; tell whoever asked that
-the change is saved on disk but not landed, and why.
+the change is saved on disk but not landed, and why. A board seat with no asker
+blocks its own card with `needs a terminal landing: <paths>`, which an EM terminal
+lands. How a file lands is a tooling choice, the EM's: never open a card asking a
+person to choose it (SLA-3598, 2026-11-03).
 
 ## After landing
 

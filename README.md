@@ -1,227 +1,239 @@
-# slashbin-ai-team
+# Slashbin AI Team
 
-**The AI engineering team behind [slashbin.io](https://www.slashbin.io?utm_source=github&utm_medium=readme&utm_campaign=ai-team) — the webhook ETL gateway for engineers and AI agents. [Try slashbin.io free →](https://www.slashbin.io?utm_source=github&utm_medium=readme&utm_campaign=ai-team)**
+**Give your AI agents work without babysitting every session.**
 
-*Product Owner, Engineering Manager, SRE — coordinating autonomously to ship software.*
+Run Claude Code or Codex as an agent with a role, your tools, and a place to receive
+work. Assign tasks through **Paperclip**, talk through **Discord**, or use both.
+**A Paperclip agent needs no Discord account or bot.**
 
-**Build AI employees for your business on Discord. Give each one a role, connect it to your tools, and let them work together — across one product or across an entire portfolio.**
+This is the harness behind the AI team building [Slashbin](https://www.slashbin.io?utm_source=github&utm_medium=readme&utm_campaign=ai-team).
+We're sharing it so you can run your own. **Free, self-hosted, MIT licensed.**
 
-[![CI](https://github.com/xrgarcia/slashbin-ai-team/actions/workflows/ci.yml/badge.svg)](https://github.com/xrgarcia/slashbin-ai-team/actions/workflows/ci.yml)
+[![CI](https://github.com/slashbin-io/slashbin-ai-team/actions/workflows/ci.yml/badge.svg)](https://github.com/slashbin-io/slashbin-ai-team/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-- **Cost:** $0 marginal under your Claude Max plan. Each bot runs through the Claude Code CLI — no API charges, no SaaS subscription, no per-bot fees.
-- **Focused context:** Each bot's `CLAUDE.md` is its job description. A PO bot loads product context, an SRE bot loads ops context. Separated context produces sharper output than one generalist juggling every role in one window.
-- **Async parallelism:** While you DM the PO, the EM bot can be reviewing a PR and the SRE bot can be watching a deploy. Multiple bots = multiple things happening at once, not role-play.
-- **Safe to leave running:** an agent that can merge a PR needs guarantees about what happens when it crashes. [See below.](#why-safe-to-leave-running)
+**[Start with Paperclip →](docs/paperclip.md)** ·
+**[Start with Discord →](docs/INSTALL.md)** ·
+**[Documentation →](#documentation-table-of-contents)**
 
-Built on [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI. Each bot gets full access to your codebase, MCP servers, and tools — not a chatbot wrapper, but a real AI teammate that can read code, query databases, create issues, and ship work.
+## Contents
 
-```bash
-git clone https://github.com/xrgarcia/slashbin-ai-team.git
-cd slashbin-ai-team && npm install
-npm run setup     # asks a handful of questions, validates every answer
-npm start
+- [The problem it solves](#the-problem-it-solves)
+- [How it works](#how-it-works)
+- [Use Paperclip, Discord, or both](#use-paperclip-discord-or-both)
+- [What changes in your day](#what-changes-in-your-day)
+- [Start with one agent](#start-with-one-agent)
+- [Why we built it](#why-we-built-it)
+- [Documentation table of contents](#documentation-table-of-contents)
+- [Configuration](#configuration)
+- [Commands](#commands)
+- [Contributing](#contributing)
+- [License](#license)
+
+## The problem it solves
+
+You already have an agent that can read a repo, review a change, or investigate a
+problem. Keeping that work moving takes more than the prompt that started it.
+
+Someone has to receive the next assignment, preserve context between conversations,
+notice when a run stops, and follow up when a dependency finishes. If that someone
+is always you, every handoff becomes another terminal session to manage.
+
+Slashbin AI Team handles that connection between your agent and the people assigning
+it work. Each agent has its own working directory, role, permissions, and state.
+It receives work, runs the CLI you selected, and returns the answer to the place
+the work came from.
+
+On Discord, it also keeps conversation history and can schedule work and follow-ups.
+On Paperclip, work stays attached to its task, with a reply and an explicit outcome.
+
+## How it works
+
+```text
+Paperclip task and/or Discord message
+  → Slashbin AI Team
+  → your agent's role, working directory, and permissions
+  → Claude Code or Codex
+  → reply and task outcome on Paperclip, or reply in Discord
 ```
 
-Full walkthrough including the Discord side: **[docs/INSTALL.md](docs/INSTALL.md)**.
+You supply the role, tools, and authority. The harness connects the agent to its
+work and manages its runs. A role file describes what an agent should do; the
+runtime's permissions determine what it can actually do.
 
-## Who this is for
+| You choose | What it controls |
+|---|---|
+| Runtime | Claude Code or Codex, selected per agent with `BOT_RUNTIME` |
+| Working directory | The agent's own repo, set with `CLAUDE_CWD` on either runtime |
+| Role | `CLAUDE.md` for Claude Code; `AGENTS.md` for Codex |
+| Tools and permissions | What the agent may read, change, or access through MCP |
+| Where work arrives | Paperclip, Discord, or both |
 
-Three patterns where an AI team beats a single generalist agent:
+Runtime capabilities differ. For example, restricted Codex runs have no network or
+MCP access; isolated Codex board runs cannot push to GitHub. Read the
+[runtime comparison](docs/runtimes.md#what-differs-on-codex) before choosing the
+permissions for a role.
 
-**1. Consulting / agency operators** — one PO bot fields asks across multiple clients and routes work into per-client EM and SRE bots. Each client gets a dedicated `CLAUDE.md` and its own Discord channels. Strategy stays with you; coordination stays with the bots.
+## Use Paperclip, Discord, or both
 
-**2. Multi-business operators** — you run several companies, each with its own PO/EM/SRE team. One Discord server, separated channels per business, separated context per bot. Bots from different businesses don't cross-talk unless you whitelist them.
+Both connections are optional individually. **At least one must be configured.**
 
-**3. Single business, many service owners** — role-based bots (PO, EM, SRE, Support) coordinating on one product. The PO writes issues, the EM decomposes and approves, the [Foreman](https://github.com/xrgarcia/slashbin-ai-foreman) implements, the EM bot reviews, you ship.
-
-**Also useful for:**
-
-- **Vibe coders** — your AI builds the pipeline, you never touch webhook plumbing
-- **Developers** — replace boilerplate with AI employees that handle ops, reviews, and coordination
-- **Small business owners & solopreneurs** — run a team of AI employees without hiring, from product owner to SRE
-
-> **Why separate bots if you're solo?** Each bot has a focused context window — a PO bot loaded with product context produces sharper product output than a generalist juggling product, ops, and code in one session. And bots run in parallel: while you're talking to one, the others are working. Async, not role-play.
-
-## Why "safe to leave running"
-
-Plenty of projects put an LLM in Discord. The hard part isn't answering — it's what happens when an agent that can **merge a PR** crashes halfway through. These guarantees each exist because the failure happened here first:
-
-- **A crashed run is never blindly retried.** If a resumed session already started, called a tool, or produced text, the harness refuses to re-run it and tells you to check what landed. Re-running a prompt that merged a PR merges it twice. At-most-once, by construction.
-- **A step-cap is reported as a step-cap.** Hitting the limit means the work so far landed — you get "reply to continue", not a bare exit code that reads as total failure.
-- **A bot that can't reach Discord dies.** It doesn't sit there reporting healthy while ignoring every message. `npm run status` tells you *connected*, not just *running*.
-- **A scheduled run survives a reconnect.** Jobs aren't marked "ran" until their channel actually resolves, so a gateway blip doesn't silently burn the day's run.
-- **A dropped attachment says so.** The bot will never claim nothing was attached when something was.
-- **Bots can't spiral.** Bot-to-bot exchanges stop after a limit, and any human message resets it — you are always the circuit breaker.
-
-## What you can build
-
-- A **Product Owner** that manages your backlog, writes issues, and talks to customers
-- An **Engineering Manager** that decomposes epics, reviews PRs, and coordinates deploys
-- An **SRE bot** that monitors services, picks up approved issues, and ships fixes
-- A **Support agent** that answers questions using your docs and database
-- Any role you can describe in a `CLAUDE.md` file
-
-Each bot is defined by its context — a `CLAUDE.md` that describes who it is, what it knows, and what it can do. Change the context, change the employee.
-
-**What to include:**
-
-| Section | Purpose | Example |
+| Where you work | What the agent does | What you need |
 |---|---|---|
-| **Role** | Who the bot is | "You are a product owner for Acme Corp" |
-| **Quick lookups** | What it can query | "Query Postgres via MCP, check Stripe billing" |
-| **Actions** | What it's allowed to do | "Create GitHub issues, commit and push" |
-| **Terminology** | Domain terms | "Golden Model = canonical output schema" |
-| **Repos** | Where to find code and file issues | "acme/backend — main API server" |
+| **Paperclip only** | Receives tasks assigned to its board seat, works within its permissions, and posts the answer on the task | A Paperclip board and the agent's own key; no Discord setup |
+| **Discord only** | Answers DMs, mentions, or monitored channels; supports conversation memory, files, schedules, and follow-ups | A Discord bot token and your access rules; no Paperclip setup |
+| **Both** | Accepts board assignments and Discord conversations through the same agent runtime | Both connections configured; board access is controlled separately |
 
-Keep it under 100 lines. Claude loads the full `CLAUDE.md` on every message — lean context means faster responses. Start from `CLAUDE.md.example`.
+### Paperclip-only
 
-## Features
+**Already using Paperclip? Give an agent a seat on your board and point this
+harness at it.** The connector picks up assigned tasks, runs the agent, and posts
+its answer under the task's run. A task the agent cannot complete is reported as
+blocked. Dependencies and escalations can carry the work to its next owner.
 
-**Agent runtime** — spawns the `claude` CLI per message. Serialized send queue, automatic message splitting, per-request step and time caps, and a concurrency guard that refuses politely rather than thrashing.
+Board runs are read-only by default. Choose `engineering` for scoped code work, or
+`parity` when the board should grant the same access as the agent's Discord
+sessions. The isolated modes keep Discord memory out of board runs; `parity`
+opens the session's files and tools and needs the same trusted audience.
 
-**Live progress** — while a request runs, the bot posts one status line that is edited in place as it works (`⚙️ working — 6 steps · Read bot.js`), then removed when the answer arrives.
+A board run reads its card (status, assignee, creator, reviewer, unblock owner, blockers) from a "Card now" block in its prompt; it has no board key to read it with.
 
-> It reports **activity, never prose**. The answer is still delivered exactly once, at the end, unsplit. That distinction is the whole design: an earlier version streamed the reply text itself, so a preamble like "Let me check…" landed as its own message and the bot looked like it answered twice. Tool *inputs* are never shown either — a Bash command routinely carries a connection string.
->
-> Turn it off with `BOT_PROGRESS_ENABLED=false`.
+**[Paperclip setup and task lifecycle →](docs/paperclip.md)** ·
+[Board permissions and runtime limits →](docs/paperclip-board-execution.md)
 
-**Harness skills, one golden source** — skills that operate on harness-owned data ship *with the harness* in `skill-pack/` and load into every bot automatically, namespaced as `/slashbin-harness:<name>`. No copying into each bot's repo.
+### Discord
 
-> The harness publishes its **resolved** paths — `$BOT_STATE_DIR`, `$BOT_SUMMARIES_DIR`, `$BOT_BUFFER_FILE` and friends — into every run. Pack skills read those and never name a file, which is what stops them going stale when a bot is renamed or a directory moves. Disable with `BOT_SKILL_PACK=`; add your own with `BOT_EXTRA_SKILL_PACKS`.
+Talk to an agent from your laptop or phone. Send it a file, ask what you decided
+earlier, or ask it to post a recurring report. While it works, a status line shows
+activity; the answer arrives when the run finishes.
 
-**Roles and identity** — one bot = one `CLAUDE_CWD`. That directory's `CLAUDE.md` is its role, its `.mcp.json` its tools, its skills its procedures.
+Schedules, follow-up wake-ups, and background conversation summaries use Discord.
+They are off on a Paperclip-only agent. Board tasks keep their own sessions;
+connecting both surfaces does not create a shared conversation.
 
-**Memory and continuity** — each channel keeps its own Claude session, persisted across restarts. A rolling buffer records everything; when it fills, the oldest slice is summarized rather than dropped. A background summarizer writes daily summaries, and the last 48 hours are injected into new sessions.
+**[Discord installation →](docs/INSTALL.md)** ·
+[Memory, files, schedules, and follow-ups →](docs/usage.md)
 
-**Recall** — `/slashbin-harness:remember <question>` searches everything the bot has: **every** daily summary (not just the injected window), the live conversation buffer, files people sent, live sessions and scheduled runs.
+## What changes in your day
 
-> It reports **which sources it actually searched**, so "searched and found nothing" is never confused with "never searched". That distinction is the feature: the version this replaces read three paths that had been dead for months, reported it had checked them, and answered confidently from the fraction it happened to find.
->
-> Works mid-conversation on a resumed session, where the harness does not re-inject context — so a long conversation no longer *loses* memory as it goes.
-
-**Multiple employees, one install** — N bots from one clone, each with its own token, role, channels and state. Manage them individually (`--name`) or see them all (`npm run list`). Bots can @mention each other, with loop prevention built in.
-
-**Access control** — allowlists for users, channels and peer bots. Humans are gated by `ALLOWED_USERS`, bots by `ALLOWED_BOTS`; neither list has to name the other's members.
-
-**Work that happens without you** — *"every weekday at 7am, post the customer reach numbers"*. Just ask; the bot schedules it, reads the job back, and tells you when it will next fire. Times are in **your** timezone, not the server's. Runs missed during a restart are recovered rather than skipped.
-
-**Follow-ups it keeps** — *"I'll check back in twenty minutes"* is a job on disk, not an intention. A bot can set its own one-shot wake-up, carry forward what it already knows, and keep watching something across as many looks as it needs — choosing the gap each time, staying silent while nothing changes, and stopping the moment it has an answer. Nothing survives on hope: the run that promises the follow-up schedules it in the same breath.
-
-**Tell it the moment something happens** — a follow-up can name a signal alongside its timeout: *wake when `dev-deploy-done` fires, or in 30 minutes, whichever comes first.* Anything that can run a command fires one (`npm run signal dev-deploy-done`) — a CI step, a git hook, the last line of a deploy script. The sender passes a **name**, never a prompt: the words that run are the bot's own, written when it made the promise. The timeout is always there, so a signal that never arrives costs nothing.
-
-**Triggers** — a DM, an @mention, any message in a monitored channel, or an emoji reaction.
-
-**Files, any type, both directions** — attach anything and the bot opens it; reply to a message that has one and ask about it. Bots hand files back via an outbox or a marker. Oversized files are reported, never silently dropped.
-
-**Operations** — `start`/`stop`/`restart`/`status`/`list`/`logs`, structured logging, graceful shutdown, duplicate-instance guard, and `npm run doctor` (plus `doctor:fleet` for every bot at once).
-
-## Commands
-
-In Discord:
-
-| Command | What it does |
+| The work you keep doing | What the harness provides |
 |---|---|
-| `/fresh` | Clear this channel's session; the next message starts a new conversation |
-| `/stop` | Kill the running request in this channel |
-| `/status` | Buffer size, message count, attachments, whether a request is running |
+| Opening a terminal to pass along the next board assignment | A connector that picks up tasks assigned to the agent and posts its answer back |
+| Reconstructing earlier Discord conversations | Saved sessions, a conversation buffer, summaries, and a recall skill that names the sources it searched |
+| Remembering to ask whether something finished | On Discord, stored follow-ups that can wake on a timer or a named signal |
+| Guessing whether an agent is connected or stuck | Connection checks, logs, a diagnostic command, and progress shown during Discord runs |
+| Deciding whether a failed run already acted before retrying | Resume checks that refuse a blind fresh retry after activity; board attempts have durable recovery |
+| Coordinating different responsibilities in one context | Separate agents with their own roles, tools, state, and permissions |
 
-> **These names are reserved.** The harness answers them before your bot ever sees
-> the message, so a command of your own with one of these names — including any
-> `BOT_STOP_WORDS` — **can never run**. Nothing errors; it silently does nothing
-> while still appearing in the bot's own list of what it can do. `npm run doctor`
-> fails if it finds one, and the bot warns at startup.
+These are controls around an agent's work. Review and verification still belong in
+the role and workflow you give it. A failed run can leave partial work; a reply is
+not proof that a deploy succeeded.
 
-In your shell (add `-- --name <bot>` to target one instance):
+## Start with one agent
 
-| Command | What it does |
-|---|---|
-| `npm run setup` | Interactive configuration, validated as you go |
-| `npm run doctor` | Check an existing install; exits non-zero on failure |
-| `npm run doctor:fleet` | Check **every** bot in `ecosystem.config.js` in one pass — tokens, Paperclip board keys, schedules, stale processes |
-| `npm run signal <name>` | Tell a bot something happened, waking any follow-up that was waiting for it |
-| `npm run advise` | Read an existing install and list what to do **before** upgrading. `--json` for an agent; `--dir` to point at any checkout |
-| `npm start` / `stop` / `restart` | Manage the bot |
-| `npm run status` | Is it running — and is it *connected*? |
-| `npm run list` | Every bot instance in this checkout |
-| `npm run logs [N]` | Tail the log |
-| `npm run summarize` | Summarize now rather than on the interval |
-| `npm test` | The suite |
-
-## Connecting tools (MCP)
-
-Put a `.mcp.json` in your project directory:
-
-```json
-{
-  "mcpServers": {
-    "stripe": { "command": "npx", "args": ["-y", "@stripe/mcp"] },
-    "db": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-postgres", "postgresql://..."] }
-  }
-}
-```
-
-Any MCP server works. In `restricted` mode an MCP tool runs only if `BOT_PERMISSION_ALLOW` names it (`mcp__server` for a whole server, `mcp__server__tool` for one tool). Set `MCP_CONFIG_STRICT=true` to load only the servers in `MCP_CONFIG` and none of the host's.
-
-## Tool exposure
-
-| `BOT_PERMISSION_MODE` | Behaviour |
-|---|---|
-| `restricted` *(default)* | Only `BOT_ALLOWED_TOOLS` — read-only built-ins by default. Runs in `dontAsk` mode: anything else, MCP tools included, is denied unless `BOT_PERMISSION_ALLOW` pre-approves it. No user or repo settings file is read, so none can approve a tool; put the bot's own settings in `BOT_SETTINGS`. CLAUDE.md still loads |
-| `bypass` | Every tool, no permission prompts. `BOT_PERMISSION_DENY` still applies; pair it with a `BOT_SETTINGS` sandbox to keep the shell off the rest of the machine |
-
-**Use `bypass` only for a bot you intend to let write code and run commands, and only alongside a real `ALLOWED_USERS`.** In that configuration anyone who can reach the bot can run commands on your machine. It warns on every start.
-
-Running several bots? Set `BOT_PERMISSION_MODE_DEFAULT` once in the host environment instead of repeating `BOT_PERMISSION_MODE` in every app entry. Resolution order:
-
-1. `BOT_PERMISSION_MODE` — this bot. Always wins.
-2. `BOT_PERMISSION_MODE_DEFAULT` — every bot on this host that sets no mode of its own.
-3. `restricted` — the built-in default.
-
-The startup log names which of the three the value came from, so one bot behaving differently from its siblings is a question you can answer.
-
-Upgrading from 1.x? `BOT_PERMISSION_MODE=bypass` restores the old behaviour — see [UPGRADING.md](UPGRADING.md).
-
-## Running a team
+You need Node.js 18 or newer, an installed and authenticated Claude Code or Codex
+CLI, and a machine to run the harness. The runtime guide lists
+[additional sandbox prerequisites](docs/runtimes.md).
 
 ```bash
-cp ecosystem.config.example.js ecosystem.config.js   # edit the three paths at the top
-npm install -g pm2
-pm2 start ecosystem.config.js && pm2 save
+git clone https://github.com/slashbin-io/slashbin-ai-team.git
+cd slashbin-ai-team
+npm install
 ```
 
-Secrets are referenced by name and read from the environment — never written into that file. Supply them via `.env` or a secrets manager:
+Then take the path that matches where you work:
+
+- **Paperclip:** follow the [Paperclip guide](docs/paperclip.md). Configure the board,
+  the agent's key, and its working directory in `.env`. Leave `DISCORD_TOKEN` unset.
+- **Discord:** follow the [install guide](docs/INSTALL.md). Create the Discord bot,
+  then run `npm run setup` to configure and check it.
+- **Both:** configure Discord, then add the [Paperclip connector](docs/paperclip.md).
+
+Give the agent a role in its project repo: `CLAUDE.md` for Claude Code or
+`AGENTS.md` for Codex. Describe its responsibility, the sources it should use,
+and what it may decide. Use an existing role file if the repo already has one.
 
 ```bash
-doppler run --project my-project --config prd -- pm2 start ecosystem.config.js
+npm run doctor
+npm start
+npm run status
 ```
 
-`npm run doctor` fails if it finds a literal credential in the config.
+For a first useful task, ask it to read your project's README and explain how to
+run the project, naming the files it used. Assign that task on Paperclip or send
+it in Discord. That checks whether the agent can find and use its own context.
 
-**Which supervisor?** PM2 or systemd for production; the built-in manager is for development and single-bot installs.
+Once that works, add the tools the role needs and check their permissions.
+The default is restricted access. [Tool setup →](docs/usage.md#connecting-tools-mcp)
 
-### Bot-to-bot coordination
+Start with one role. Add an Engineering Manager, Product Owner, SRE, or another
+role when you have distinct work to give it. Each can use a different runtime.
+[Running a team →](docs/usage.md#running-a-team)
 
-Both bots must whitelist each other:
+**The code is free to use and modify under the [MIT license](LICENSE).**
+You supply the host and the agent CLI account; usage is billed according to how
+that CLI is signed in.
 
-```env
-# Product Owner's env — allow the EM to talk to it
-ALLOWED_BOTS=<em-bot-user-id>
-# Engineering Manager's env — allow the PO to talk to it
-ALLOWED_BOTS=<po-bot-user-id>
-```
+## Why we built it
 
-Exchanges stop after `MAX_BOT_EXCHANGES` (default 2). Any human message resets the counter.
+We use this harness to run the agents building Slashbin. Giving agents real work
+made the gaps concrete: a process could be running while disconnected, a promised
+follow-up could disappear with the conversation, and a failed run could have
+already taken an action before anyone noticed.
+
+The connection checks, stored follow-ups, resume checks, and task outcomes address
+those failures. We're sharing the harness so other developers can use it, adapt
+it, and contribute what they learn.
+
+[Slashbin](https://www.slashbin.io?utm_source=github&utm_medium=readme&utm_campaign=ai-team)
+is the webhook ETL and programmable gateway our team builds. It gives applications
+and agents a way to receive, transform, and deliver business events. If your next
+project involves connecting those systems, that's where it fits.
+
+The implementation part of our engineering workflow is also open source:
+[Slashbin AI Foreman](https://github.com/slashbin-io/slashbin-ai-foreman) picks up
+approved issues and opens pull requests. Connect the roles and workflow you need.
+
+## Documentation table of contents
+
+Each guide has its own table of contents. Start with installation or Paperclip,
+then follow the reference that matches your task.
+
+| Page | What you will find |
+|---|---|
+| [Install guide](docs/INSTALL.md) | Prerequisites, Discord setup, role files, starting an agent, and checking the first reply |
+| [Paperclip guide](docs/paperclip.md) | Board-only setup, both surfaces, task pickup, outcomes, dependencies, and escalations |
+| [Daily use and operations](docs/usage.md) | Tools, memory, files, schedules, signals, stopping work, and running a team |
+| [Runtime guide](docs/runtimes.md) | Claude Code and Codex layouts, capabilities, switching, and limitations |
+| [Configuration reference](#configuration) | Environment variables and their defaults |
+| [Command reference](#commands) | Discord commands and shell commands |
+| [Board execution](docs/paperclip-board-execution.md) | Read-only, engineering, and parity access; prerequisites and troubleshooting |
+| [Run environment](docs/run-environment.md) | How credentials and environment variables reach each runtime |
+| [Board decisions](docs/board-decisions.md) | Status ownership, escalation routing, and handling concurrent changes |
+| [Model-work triggers](docs/model-work-triggers.md) | Which board wakes start the model: intake statuses, re-looks at answered waits, the recommended quiet setup |
+| [Landing](docs/landing.md) | Rules for committing and pushing only the changes an agent owns |
+| [Harness skill pack](skill-pack/README.md) | Shared skills and the environment paths they use |
+| [Upgrading](UPGRADING.md) | Upgrade advice and changes existing operators need to make |
+| [Security](SECURITY.md) | Access controls, hardening, and private vulnerability reporting |
+| [Contributing](CONTRIBUTING.md) | Development workflow, checks, and compatibility expectations |
+| [Changelog](CHANGELOG.md) | Release history |
+| [Code of conduct](CODE_OF_CONDUCT.md) | Community expectations |
 
 ## Configuration
 
-Only `DISCORD_TOKEN` is required. Every setting below is read by the code — CI fails if this table and the source disagree. **Resolution order: environment variable → default.**
+The tables below are the canonical environment-variable reference, checked against
+the code by `test/config-docs.test.js`. For a first install, use the guides above.
+For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
+
+<details>
+<summary>Expand the full configuration reference</summary>
 
 ### Identity
 | Variable | Default | Description |
 |---|---|---|
-| `DISCORD_TOKEN` | *(required)* | Bot token from the Developer Portal |
-| `CLAUDE_CWD` | current dir | **Your** project repo — its `CLAUDE.md` is the bot's role |
+| `BOT_SURFACES` | *(from configuration)* | Where the bot answers: `discord`, `paperclip`, or `discord,paperclip`. Unset: Discord if `DISCORD_TOKEN` is set, plus any Paperclip board configured; with neither the bot exits `78`. A declared surface is a prerequisite: `paperclip` needs the Paperclip connector enabled first (`PAPERCLIP_URL` and `PAPERCLIP_API_KEY`, or `PAPERCLIP_EXTRA_BOARDS`), and the bot refuses to start (exit `78`) without it |
+| `DISCORD_TOKEN` | — | Bot token from the Developer Portal. Required when `BOT_SURFACES` names `discord`. Unset with `BOT_SURFACES` unset, the bot answers on its Paperclip board alone (`Discord off — Paperclip-only`), and refuses to start (exit `78`) if it has no usable board either |
+| `CLAUDE_CWD` | current dir | **Your** project repo — `CLAUDE.md` gives Claude its role; `AGENTS.md` gives Codex its role |
 | `BOT_NAME` | `bot` | Instance name; scopes pid, log and session files |
 | `MCP_CONFIG` | *(none)* | Path to `.mcp.json` if not in `CLAUDE_CWD` |
 | `MCP_CONFIG_STRICT` | `false` | `true` loads ONLY the servers in `MCP_CONFIG` (`--strict-mcp-config`), or in `CLAUDE_CWD`'s own config when `MCP_CONFIG` is unset |
@@ -235,7 +247,10 @@ Only `DISCORD_TOKEN` is required. Every setting below is read by the code — CI
 | `ALLOWED_USERS` | *(empty = everyone)* | User IDs allowed to drive the bot |
 | `BOT_REQUIRE_ALLOWLIST` | `false` | Refuse to start when `ALLOWED_USERS` is empty |
 | `MONITOR_CHANNELS` | *(none)* | Channels answered without an @mention |
-| `REPLY_FINAL_TEXT_ONLY` | `false` | `true` posts only the text written after the run's last tool call; anything said before a tool call is dropped from the reply |
+| `ALERT_CHANNELS` | *(none)* | Channels where a monitoring webhook posts alerts. Set with `ALERT_WEBHOOKS` and `ALERT_RUNNER`, or the alert runner stays off and the bot logs why |
+| `ALERT_WEBHOOKS` | *(none)* | Webhook ids whose messages in `ALERT_CHANNELS` are alerts. Any other message there, from a person, a bot or another webhook, is treated as it would be without the alert runner |
+| `ALERT_RUNNER` | unset | The command that answers an alert, never the model: alert text is a vendor's, not a person's request. It follows `PAPERCLIP_ROUTINE_RUNNER`'s contract (JSON on stdin: `identifier` = message id, `title` = embed title, `description` = full text; exit 0 posts stdout in a thread on the alert, exit 3 declines with no thread). Any other exit is reported in the thread. Alerts run one at a time, in `CLAUDE_CWD`, with a board run's environment and `CLAUDE_TIMEOUT_MS` |
+| `REPLY_FINAL_TEXT_ONLY` | `false` | `true` posts only the text written after the run's last tool call; anything said before a tool call, and any draft a `Stop` hook refused, is dropped from the reply |
 | `ALLOWED_CHANNELS` | *(none)* | Restrict responses to these channels |
 | `ALLOWED_BOTS` | *(none)* | Peer bot IDs allowed to interact |
 | `MAX_BOT_EXCHANGES` | `2` | Consecutive bot-to-bot exchanges before stopping |
@@ -246,54 +261,48 @@ Only `DISCORD_TOKEN` is required. Every setting below is read by the code — CI
 | `BOT_PERMISSION_MODE` | `restricted` | `restricted` or `bypass`. This bot only |
 | `BOT_PERMISSION_MODE_DEFAULT` | — | Host-wide default for bots that set no `BOT_PERMISSION_MODE` |
 | `BOT_ALLOWED_TOOLS` | `Read,Glob,Grep,WebFetch,WebSearch,TodoWrite` | Built-ins exposed in `restricted` |
-| `BOT_BOARD_TOOLS` | `Read,Glob,Grep` | Paperclip board runs only, in every mode: the built-in tools a board run gets |
-| `BOT_BOARD_PERMISSION_ALLOW` | *(none)* | Paperclip board runs only: permission rules pre-approved for a board run, e.g. `mcp__my-db`. A `Bash` rule here runs sandboxed to `CLAUDE_CWD` |
+| `BOT_RUN_ENV` | — (everything) | Comma-separated exact variable names a run inherits from the bot's process, beside PATH, HOME, locale, TMPDIR, XDG_* and CODEX_HOME and the harness's own settings (the mail, calendar and landing policies, the BOT_* paths, commit identity), which a run always keeps. A `*`, a `NAME_*` prefix or a name JavaScript objects reserve refuses startup (exit `78`). It limits credentials, never policy. On a Codex bypass run a listed variable reaches the MCP servers, and its commands see it only when its name is no credential's (`*_TOKEN`, `*_KEY`, `*_BEARER`, `*_AUTH`...) and its whole value is one absolute path; anything else is hidden from them. A variable an MCP server's env gives it is hidden too, unless it is the same name and value as an inherited variable the commands keep. The board connector keys leave every run and the Discord and Paperclip credentials leave every board run, recognised by name and by value; one shorter than 6 characters refuses startup. A harness setting that holds a withheld credential's value or a whole hidden server value, an MCP server env that would replace a harness setting, a `${VAR}` in a Codex MCP server's `command`, `args` or `cwd` that the run's commands cannot read, a BOT_SETTINGS `env` block on a bot that runs board tasks, or a hidden list too long for one argument, refuses the configuration rather than be dropped. Claude Code cannot keep a variable it has from its commands; only Codex can. Set it on a bot that must hold only its own keys: under pm2 a run otherwise inherits the whole launching shell. The full matrix: [docs/run-environment.md](docs/run-environment.md) |
 | `BOT_PERMISSION_ALLOW` | *(none)* | `restricted` only: comma-separated permission rules pre-approved in `dontAsk` mode, e.g. `mcp__my-db,Bash(gh issue list:*)` |
 | `BOT_PERMISSION_DENY` | *(none)* | Comma-separated permission rules always denied; deny beats allow, e.g. `Bash(gh *--repo*)` to keep an allowed `gh` command on one repo. Honoured in `bypass` too: nothing prompts, but a denied tool or path stays denied |
 | `BOT_SETTINGS` | *(none)* | Claude Code settings (a path or inline JSON) passed to every session with `--settings`, which the repository's own settings cannot loosen. E.g. a shell sandbox for a `bypass` bot: `{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"filesystem":{"denyRead":["~/"],"allowRead":["/srv/bot-repo"]}}}`. Invalid inline JSON stops the bot at startup |
 | `BOT_MAIL_ALLOWED_RECIPIENTS` | *(none)* | With the claude.ai Gmail `send_message` tool allowed: the only addresses it may send to, in to, cc or bcc. Set, the pack's mail gate also refuses drafts, replies and unknown arguments, and fails closed. Unset, sends are not checked |
 | `BOT_MAIL_SUBJECT_PREFIX` | *(none)* | With `BOT_MAIL_ALLOWED_RECIPIENTS` set: every sent subject must start with this, e.g. `Bot:` |
 | `BOT_CALENDAR_NO_ATTENDEES` | *(none)* | `true`: the pack's calendar gate checks the claude.ai Google Calendar `create_event`, `update_event` and `delete_event`. It refuses any attendee, any calendar but `primary`, unknown arguments, and an update or delete without `notificationLevel: "NONE"`, and fails closed. It cannot see an existing event's guests or title. Unset, calendar writes are not checked |
+| `BOT_CALENDAR_OWN_EVENTS` | *(none)* | With `BOT_CALENDAR_NO_ATTENDEES` set, `true`: the bot may update or delete only events it created. The pack records each created event's id in `calendar-events` under `BOT_STATE_DIR`; an update or delete on any other id is refused, and so is every one when that file cannot be read |
+| `BOT_CALENDAR_TITLE_PREFIX` | *(none)* | With `BOT_CALENDAR_NO_ATTENDEES` set: every created event's title, and any title an update sets, must start with this, e.g. `Bot:` |
 | `BOT_LAND_PATHS` | *(none)* | Comma-separated globs, relative to the bot's repo (`CLAUDE_CWD`), of the files the pack's `land` skill may commit and push to the checkout's upstream branch; `!glob` excludes, e.g. `notes/**,skills/**,!skills/guarded/**`. It lands only the files it is named, refuses a checkout with unpushed commits, and pushes the exact commit it checked (built outside the checkout, so another session's commit is never published and local commit hooks do not run); a rejected push leaves nothing behind. Pair it with `Edit(...)` rules on the same paths and an allow rule for the command. Unset, landing is off |
 | `BOT_SUMMARIZER_TOOLS` | `Read` | Tools a summary run may use, in every mode. Summaries never get MCP servers or the skip flags, and take `BOT_PERMISSION_DENY` and `BOT_SETTINGS` |
 
-### Claude
+### Agent runtime
 | Variable | Default | Description |
 |---|---|---|
-| `CLAUDE_MODEL` | CLI default | e.g. `claude-opus-5` |
-| `SUMMARIZE_MODEL` | `CLAUDE_MODEL` | A cheaper model is fine here |
-| `CLAUDE_BIN` | `claude` | Path to the CLI |
-| `CLAUDE_MAX_TURNS` | `100` | Steps per request before a cap-out |
+| `BOT_RUNTIME` | `claude` | The agent CLI this bot runs on: `claude` (Claude Code) or `codex` (OpenAI Codex CLI). Every run the bot makes — Discord, scheduled jobs, summaries, board tasks — uses it, and `npm run doctor` checks only it. No fallback to the other, and a session is never moved between them: after a switch each channel starts fresh. Anything else stops the bot at startup. See [docs/runtimes.md](docs/runtimes.md) |
+| `BOT_MODEL` | CLI default | The model, for whichever runtime is selected, e.g. `claude-opus-5-6` on Claude |
+| `CLAUDE_MODEL` | CLI default | Claude only: the model when `BOT_MODEL` is unset, as before. Set on a Codex bot, it stops the bot at startup |
+| `SUMMARIZE_MODEL` | the bot's model | A cheaper model is fine here; it must belong to the bot's runtime |
+| `BOT_BOARD_MODEL` | the bot's model | The model for Paperclip task runs; a cheaper one fits when judgement work forks to its own skill model |
+| `BOT_JOB_MODEL` | the bot's model | The model for scheduled-job runs |
+| `CLAUDE_BIN` | `claude` | Path to the Claude Code CLI |
+| `CODEX_BIN` | `codex` | Path to the Codex CLI, signed in with `codex login` |
+| `CLAUDE_MAX_TURNS` | `100` | Steps per request before a cap-out. `0` removes the cap; `CLAUDE_TIMEOUT_MS` then bounds a run |
 | `CLAUDE_TIMEOUT_MS` | `3600000` | Max wall time per request |
 | `SESSION_TIMEOUT_MS` | `1800000` | Idle time before a channel starts fresh |
 | `MAX_CONCURRENT_CLAUDE` | `2` | In-flight requests before new ones are refused |
 | `BOT_SYSTEM_PROMPT` | *(built-in)* | Override the harness prompt |
+| `HANDOFF_CONTRACT` | — | Where this bot's runs find the operator's shared handoff contract. `tool:<server>.<tool>`: the bot's own MCP tools carry it, and every run is told to call that tool, cite the revision it returns, and report a failed call instead of rebuilding the contract. `reader:<absolute path>`: an ES module exporting `runnerBlock()` → `{ ok, text }` whose text goes into each board task's prompt (board tasks only); a reader that cannot load or answers in another shape gives an explicit `CONTRACT UNAVAILABLE` block. Also the default for every board. A malformed value stops the bot at startup (exit `78`) |
 | `BOT_TIMEZONE` | host zone | IANA name; the bot's sense of "today" |
 
 #### Prompt layering
-
-Two optional files under the bot's `CLAUDE_CWD` are added to the front of every
-request's system prompt. Both are read per message, so an edit lands on the next
-message with no restart, and a missing file simply contributes nothing.
-
 | File | Scope | For |
 |---|---|---|
 | `.claude/system-prompt-overrides.md` | the whole repo | Instructions that must beat the harness defaults they contradict |
 | `.claude/channel-prompts/<channel-id>.md` | one channel | What changes per audience — who the bot is addressing, what that person needs, what it must not say to them |
 
-A channel file may be named for the channel instead (`<channel-name>.md`), but
-the ID is preferred and wins if both exist: renaming a channel in Discord must
-not silently detach it from its instructions.
-
-They layer in that order — repo first, channel second — so the narrower file is
-the later word on anything both touch. Both ride at the **head** of the prompt,
-never the tail: the whole prompt is one argv string against a kernel size
-ceiling, and the clamp that keeps it under cuts from the end.
-
 ### Memory
 | Variable | Default | Description |
 |---|---|---|
 | `BOT_STATE_DIR` | `BOT_HISTORY_DIR` | **One root for everything a bot remembers** — buffer, sessions, and the default parent for the rest |
+| `BOT_RECORD_DIR` | `~/.local/state/slashbin-ai-team/<state root name>-<hash>` | Without a company record: where the bot keeps its schedules, seen channels, checkpoints and board state. It must lie outside every folder an agent run can write (`CLAUDE_CWD`, `BOT_STATE_DIR`, the attachments and outbox folders, `BOT_CONFINE_WRITE`, `BOT_BOARD_WRITE_PATHS`), or the bot refuses to start. If you move `BOT_STATE_DIR`, set this to the old folder to keep the lists |
 | `BOT_HISTORY_DIR` | `.bot-history` | Daily summaries only — the reviewable record |
 | `BOT_ATTACHMENTS_DIR` | `<history>/attachments` | Inbound files. A `restricted` bot can always read this folder; no `BOT_PERMISSION_ALLOW` rule is needed. Worth pointing **outside any git repo** — these are arbitrary user-supplied binaries, and a working tree loses them to `git clean -x` or a re-clone |
 | `BOT_OUTBOX_DIR` | `<history>/outbox` | Files written here are sent to the user |
@@ -310,19 +319,17 @@ ceiling, and the clamp that keeps it under cuts from the end.
 | `BUFFER_ROTATE_PERCENT` | `40` | Oldest N% summarized away on rotation |
 | `BUFFER_TRUNCATE_RESPONSE` | `500` | Chars of each reply kept in the buffer |
 
-**How much a bot carries into a new conversation.** Starting fresh, a bot brings
-its recent daily summaries and the conversation buffer along — up to
-`CONTEXT_MAX_BYTES`. Past that, the oldest days are left out, and the prompt says
-so, so the bot knows to go and read them rather than assume nothing happened.
-Nothing is deleted: the summaries stay on disk and `/slashbin-harness:remember`
-reaches all of them regardless of this setting. A continuing conversation carries
-none of it — it resumes the live session, which already has the history.
+### Confinement and private channels
+For a bot that serves people who must not see each other's work. Both are off unless set; a bot that sets neither runs exactly as before.
 
-Why there is a ceiling at all: this context travels to Claude as a **single
-command-line argument**, and Linux rejects any argument over 128KB outright, with
-a `spawn E2BIG` that names nothing useful. Values above ~120000 bring that back.
-Two busy weeks of summaries will reach it. The default is also a cost decision —
-64KB is roughly 16,000 tokens attached to every new conversation.
+| Variable | Default | Description |
+|---|---|---|
+| `BOT_CONFINE` | `false` | `true`: every agent process the bot starts (each run and each summary) runs inside a [bubblewrap](https://github.com/containers/bubblewrap) sandbox that holds only its working directory, its memory, the system folders, and the agent and Node installs. The host user's home is replaced by a home of the bot's own; only the CLI sign-in is carried in. This covers the agent's Read, Grep and Glob tools as well as its shell, which Claude Code's own sandbox does not: a file outside the fence does not exist for either. A host where bubblewrap cannot run refuses to start the bot. Not supported with `BOT_RUNTIME=codex` |
+| `BOT_CONFINE_READ` | *(none)* | Comma-separated absolute paths a confined run may read: an MCP server's install folder, a shared reference folder. The skill pack and the MCP and settings files the bot is configured with are added already |
+| `BOT_CONFINE_WRITE` | *(none)* | Comma-separated absolute paths a confined run may also write |
+| `BOT_CONFINE_BWRAP` | `bwrap` | The bubblewrap binary |
+| `BOT_PRIVATE_CHANNELS` | `false` | `true`: each channel's buffer, uploads, scheduled jobs, session transcripts and summaries are kept in a folder of its own (`BOT_STATE_DIR/channels/<id>`), and a run is given only its own channel's. A summary is shown only to the channel stamped in its header. A job is run only from its own channel's file, so a run cannot schedule into another channel. Requires `BOT_CONFINE=true`, and `BOT_HISTORY_DIR`, `BOT_STATE_DIR` and `BOT_ATTACHMENTS_DIR` outside `CLAUDE_CWD` (every run sees its working directory whole); otherwise the bot refuses to start. The working directory itself is shared by every channel: anything a run writes there, every channel can read |
+| `BOT_CHANNEL_GROUPS` | unset | A JSON object of group name to an array of channel-id strings, e.g. `{"acme":["123","456"]}`. Needs `BOT_PRIVATE_CHANNELS=true`. The channels of a group share one memory: one buffer, one set of summaries, one set of scheduled jobs and one folder (`BOT_STATE_DIR/channels/group_<name>`), and a run in any of them is given that folder and no other. A channel in no group is its own scope, as before. Names match `^[a-z0-9][a-z0-9-]*$`. Summaries are stamped with the scope, so what a channel said privately before joining a group stays unpublished. Sessions and the outbox stay per channel, and a job still posts to its own channel. The bot refuses to start (exit 78) on unparseable or mis-shaped JSON, a bad name, a channel in two groups, or groups set without `BOT_PRIVATE_CHANNELS=true`. Unset, nothing changes |
 
 ### Files
 | Variable | Default | Description |
@@ -362,22 +369,61 @@ Two busy weeks of summaries will reach it. The default is also a cost decision �
 | `BRIDGE_SIGNAL_DATA_MAX` | `2000` | Characters of signal text kept before truncation |
 
 ### Paperclip
-Answer tasks assigned to this bot on a [Paperclip](https://paperclip.ing) board. A task Paperclip hands to an agent is checked out to the run it opened, and writes to a checked-out task must come from that run, so the agent's command on the board must hold its run open until a comment lands under it; the bot polls its inbox, answers through the same run path as Discord, and posts the reply under the run. A board is read by people outside the bot's Discord channels, so a board run gets least privilege in every permission mode, `bypass` included: only `BOT_BOARD_TOOLS` (read-only built-ins by default), in `dontAsk` mode, which confines the read tools to `CLAUDE_CWD`, plus whatever `BOT_BOARD_PERMISSION_ALLOW` pre-approves. A Paperclip run cannot reach Discord memory — the buffer, summaries, uploads, sessions, scheduled jobs, the state folder and the outbox of files already sent are kept out of its prompt and environment, denied to the read tools, and unreadable to any shell it is allowed, which always runs in Claude Code's sandbox confined to `CLAUDE_CWD` (the host needs it: `bwrap` and `socat` on Linux; without it the task gets the fallback reply; besides `CLAUDE_CWD` it reads only the system folders — `/usr`, `/bin`, `/lib`, `/etc` and the like — so a tool kept anywhere else, such as the home folder, needs an `allowRead` in `BOT_SETTINGS`; nothing else in `BOT_SETTINGS` can loosen a board run's sandbox). No settings file — user, project or local — is read for a board run, and of `BOT_SETTINGS` it takes only the model and those sandbox rules, so no approval made for Discord sessions carries over; the `CLAUDE_CWD` CLAUDE.md still loads. Claude Code's project auto-memory, which the Discord sessions in the same `CLAUDE_CWD` write and the CLI loads at startup, is off for a board run. Its environment carries none of the bot's own configuration — every `BOT_*` variable except the few the skill pack's hooks read (the mail and calendar gates among them), `MCP_CONFIG*`, anything naming Paperclip, `DISCORD_TOKEN` and `BRIDGE_TOKEN` — since a credential inside, say, an inline `BOT_SETTINGS` could otherwise be printed into a reply; other host variables, such as one an MCP server needs, still reach it, so give a board run a shell only if those can be read by every board reader. The whole harness folder is withheld too (its `.env`, logs and default state), so set `CLAUDE_CWD` to the folder board tasks should read: a bot whose `CLAUDE_CWD` is the harness or state folder, or inside one, keeps the connector off and logs why, since Claude Code's sandbox always opens its working directory. Each task keeps its own session.
-
-This connector is the inbound half only. For a bot to create, assign or comment on tasks itself, add Paperclip's own MCP server (`@paperclipai/mcp-server`) to that bot's MCP config and allow its tools. Give every agent its own key, used by both halves, and never share it between bots — the board's record of who did what is only as true as that. The bot hides `PAPERCLIP_API_KEY` from Claude, so hand the MCP server its key under another name: set it in the bot's `env` (pm2 passes only what the ecosystem lists) and reference it from the MCP config as `${THAT_NAME}`.
-
 | Variable | Default | Description |
 |---|---|---|
 | `PAPERCLIP_URL` | — | Board origin, e.g. `https://board.example.com`. Off unless this and the key are set |
 | `PAPERCLIP_API_KEY` | — | The agent's API key. Removed from the environment Claude runs in |
-| `PAPERCLIP_PROMPT_CHANNEL` | — | Channel id whose `.claude/channel-prompts/` file applies to board replies — use the channel with the same audience as the board |
-| `PAPERCLIP_POLL_MS` | `15000` | How often the inbox is checked |
+| `PAPERCLIP_PROMPT_CHANNEL` | — | Channel id whose channel-prompt file (`.claude/channel-prompts/`, `.codex/` on Codex) applies to board replies — use the channel with the same audience as the board |
+| `PAPERCLIP_CONTRACT` | *(`HANDOFF_CONTRACT`)* | The handoff contract setting for the first board, in `HANDOFF_CONTRACT`'s form; a malformed value turns that board off |
+| `PAPERCLIP_POLICY` | *(none)* | The company task-completion policy the first board reads live for each run, as `<caseId>/<documentKey>` (extra boards: `policy`). Its text and revision go in the prompt and the run log; unreadable is said in the prompt as POLICY UNAVAILABLE. A malformed value turns that board off |
+| `PAPERCLIP_EXTRA_BOARDS` | — | More boards for the same bot, as a JSON array of `{ "id", "url", "keyEnv", "promptChannel", "events" }`. `keyEnv` names the variable holding that board's key, which is removed from the environment Claude runs in like `PAPERCLIP_API_KEY`. `events: false` keeps that one board on polling alone; unset, it follows `PAPERCLIP_EVENTS`. `escalationLabels` (array), `escalateTo`, `escalationReturnTo`, `escalationAuthority`, `escalationChannel` and `escalationMention` set that board's [escalations](docs/paperclip.md#escalations); `contract` sets that board's handoff contract in `HANDOFF_CONTRACT`'s form, defaulting to `HANDOFF_CONTRACT`, and a malformed one skips the board; every one but `escalateTo` and `escalationReturnTo` falls back to the matching `PAPERCLIP_ESCALATION_*` variable, and those two are never inherited. Each board has its own state file and task sessions; a broken entry is logged and skipped |
+| `PAPERCLIP_EVENTS` | `on` | `off`: no board opens a live-event socket, and every board is polled at `PAPERCLIP_POLL_MS`. See [Live events](docs/paperclip.md#live-events) |
+| `PAPERCLIP_POLL_MS` | `15000` | How often the inbox is checked while a board's live events are off or down |
+| `PAPERCLIP_RECONCILE_MS` | `60000` | How often the inbox is still checked while a board's live events are up — the catch-all for anything the socket missed |
+| `PAPERCLIP_STALL_MINUTES` | `15` | How long a run of the bot's seat may sit queued before the bot says on Discord (`PAPERCLIP_STALL_CHANNEL`, else its escalation channel, else its prompt channel) that the board is not starting its runs; a seat the board has in status `error` is said at once. The message lists the stuck cards (identifier, title, link, minutes): each queued run's card as waiting, and each run the board shows running that this bot is not working as blocking (it holds a slot the queued runs need). Read-only: no run or card is changed. Once per stretch. `0` turns it off |
+| `PAPERCLIP_STALL_CHANNEL` | the escalation channel | Discord channel the stall alert goes to. Set it to the engineering channel so a stalled seat is not reported only into its own conversation |
+| `PAPERCLIP_STALL_CARD` | off | `1` also opens one new card on the board per stall stretch, assigned to the board's escalation target (`PAPERCLIP_ESCALATE_TO`): the diagnosis, the stuck cards (identifier, title, link, waiting or blocking, minutes), and a note that only a board operator can cancel a blocking run. The stuck cards are never changed. One card per stretch, kept in a file beside the board's state so a restart makes no second; a failed create is retried at the next check, and the Discord post goes out regardless. With no escalation target, or a person the board will not assign a card to, only Discord is used and a warning is logged |
+| `PAPERCLIP_INTAKE` | every status but `backlog` | The card statuses a new ask starts the model in: a comma list of `backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`, `cancelled`, or `all`. A card in any other status gets one note saying so, is put back in that status, and no model run. Read from the status before the wake checked the card out. An unknown status turns the connector off. See [Model-work triggers](docs/model-work-triggers.md) |
+| `PAPERCLIP_REWAKE` | `off` | How many times the model looks again at one ask it answered as waiting, when the card wakes with nothing new asked. `off`: each such wake gets the mechanical note, no model run. A number `N`: up to `N` looks, the last told to escalate, and the note after that. Anything else turns the connector off. See [Model-work triggers](docs/model-work-triggers.md) |
+| `PAPERCLIP_RESOLVE_OWN` | `off` | `on`: a card the seat itself left blocked (a scheduled job that failed, a run the board lost) is not treated as someone else's hold; the model is started and told to end the card fixed, handed to its owner through `process.escalate`, or put to the owner as a yes or no question. An ask the model answered as waiting, woken again with nothing it waits on an open card and no `PAPERCLIP_REWAKE` look left, is looked at once per answer the same way (a wait on an open linked card is left to resume when that card is done). An escalation the model ruled would stand, with nothing done since, is looked at once more the same way. If any of these looks still ends in a plain block, the code itself hands the card up the reporting line, else escalates to `PAPERCLIP_ESCALATE_TO`. An ask goes to the owner only when the model's outcome line names the reserved decision it is (`PAPERCLIP-OUTCOME: ask <the reserved decision>`); it is announced in that same wake, and one that names none is handed up. An ask counts only once a chat message is bound to it; if it could not be announced the card is handed up through `process.escalate` instead, and if that fails too the look is not used up and the next wake tries again. An ask an earlier answer made never counts: each answer's look gets its own. Cards a `PAPERCLIP_EXTERNAL_WRITER` pattern marks as another writer's get the same routes. With none of those routes the setting is refused: a startup problem (the board connector stays off, and `npm run doctor` reports it), and the poller throws when built. Cards a person blocked, and cards in Paperclip's reconciliation hold on a lost run, stay untouched. Anything but `on` or `off` turns the connector off. See [Model-work triggers](docs/model-work-triggers.md) |
+| `PAPERCLIP_ROUTINE_RUNNER` | unset | A command that answers a routine's card in place of a model run, for example `node scripts/routine-card.mjs`. It is split on spaces and started with no shell. A card a routine opened, with no comment on it yet, is handed to the command first as JSON on stdin (`identifier`, `title`, `description`). Exit 0: what it printed is posted as the answer (an outcome line leaves the card blocked, as from the model). Exit 3: the command declines and the model is started. Any other exit, a timeout (`CLAUDE_TIMEOUT_MS`) or no output: logged, and the model is started. The command runs in `CLAUDE_CWD` with a board run's environment, is not confined as a model run is, and may be started again for the same card, so it must be safe to repeat. Unset, every card gets the model. See [Model-work triggers](docs/model-work-triggers.md) |
+| `RUNNER_REFUSAL_PATTERNS` | Claude's: a result with `"api_error_status": 429`, or `You've hit your … limit` | A JSON array of case-insensitive regular expressions matched against a failed run's final result event and stderr. A match is a runner refusal (out of tokens, usage limit, rate limit): a board task posts nothing, is never put to anyone as a decision, and waits until the limit lifts, then runs again. A chat message gets a plain reply naming when the limit lifts, and is not re-run. Set your runner's own for Codex or another CLI. Malformed, board tasks are off |
+| `RUNNER_REFUSAL_EXIT_CODES` | *(none)* | Comma list of exit codes that mean a refusal, for a runner that signals one by its exit status |
+| `RUNNER_RESET_PATTERN` | Claude's `resets 3am (America/Chicago)` | Regular expression for when a refusal says the limit lifts: named group `iso` (any date-parseable time), or `hour` with optional `minute`, `ampm` and `zone` (an IANA zone). A stated reset is when board tasks run again |
+| `RUNNER_REFUSAL_BACKOFF_MINUTES` | `15` | How long board tasks wait after a refusal that states no reset |
+| `RUNNER_POLICY_BLOCK_PATTERNS` | Claude's `stop_reason` "refusal" shapes and the CLI's "safeguards flagged this message" notice | JSON array of regexes for a Claude policy block. A policy block stops only the card that hit it (a "stopped: Claude policy block" note, no retry) and pauses no other task |
+| `RUNNER_POLICY_BLOCK_THRESHOLD` | `3` | Policy blocks within the window, across cards, that escalate to the shared pause (as an account limit) |
+| `RUNNER_POLICY_BLOCK_WINDOW_MINUTES` | `15` | That window |
+| `PAPERCLIP_RESUME_INTERRUPTED` | off | Only for an attempt saved by a bot from before durable attempts. A board task's work now runs in a worker of its own that outlives a restart (`lib/attempts.js`, under `BOT_STATE_DIR/attempts/`): the restarted bot follows it and posts its answer, never runs it again, and a worker that died midway is answered blocked. For an older attempt, `1`: a task whose answer was cut off by a restart is run once more, under the run it started in, with a note to check what the first attempt already did before acting again — so its card is closed from the real result. Turn on only when the bot's work is safe to re-check (its jobs are idempotent). Off: the task gets the fallback reply and is left blocked |
+| `PAPERCLIP_EXTERNAL_WRITER` | — | Pattern for a task description's first line, e.g. `^source: \S+#\d+$`. A matching task's status belongs to another writer (a tracker mirror): the bot comments on it, and sets its status only to block it on an answer that waits (`PAPERCLIP-OUTCOME: blocked`, linking the tasks that answer names); it never moves it otherwise, nor changes its holder. Its prompt says a hold on it is released only in the source |
+| `PAPERCLIP_ESCALATION_LABELS` | `Needs EM ruling` | Comma-separated label names that mark a blocked card assigned to this bot as an [escalation](docs/paperclip.md#escalations): it is worked, not refused, and stays blocked. Empty: no card is an escalation |
+| `PAPERCLIP_ESCALATE_TO` | — | First board only: who an escalation goes to when this bot cannot resolve it — `agent:<seat name or id>` or `user:<Paperclip user id>`, optionally followed by `\|Name`. Unset: the bot resolves or notes, never hands on |
+| `PAPERCLIP_ESCALATION_RETURN_TO` | the holder below on the chain | First board only: who a resolved escalation goes back to, same form as `PAPERCLIP_ESCALATE_TO`. Set it on the bottom bot of a chain to the seat that first handed the card up (the Foreman's seat, say); unset, the card goes back to whoever handed it to this bot |
+| `PAPERCLIP_ESCALATE_URL` | — | The process MCP endpoint whose `escalate` action carries the served board's hand-offs (`PAPERCLIP_ESCALATE_BOARD`): a `return` goes up the reporting line, a worked escalation back down its recorded chain, each recorded on the card. Needs `PAPERCLIP_ESCALATE_BEARER_ENV`; unset, hand-offs are direct writes |
+| `PAPERCLIP_ESCALATE_BEARER_ENV` | — | Name of the variable holding this bot's bearer for `PAPERCLIP_ESCALATE_URL`. Withheld from every run's commands |
+| `PAPERCLIP_WAKE_SKIP_URL` | — | An MCP endpoint with a `lane_for_repo` tool (input `{ repo: "owner/repo" }`, answers `{ lane }`). With `PAPERCLIP_WAKE_SKIP_LANE` and `PAPERCLIP_WAKE_SKIP_BEARER_ENV`, a wake on a card whose description has a `source: owner/repo#N` line, where that repo's lane is the one named, starts no model run and writes nothing to the card: another system dispatches that step itself. Logged once per run with the card, source and reason. A card with no source line, or a source in another lane, wakes as before; so does any card when the lookup fails (fail open, with a warning). Answered lookups are cached for 60 seconds. All three set or none |
+| `PAPERCLIP_WAKE_SKIP_LANE` | — | The lane name whose source repos are dispatched elsewhere (see `PAPERCLIP_WAKE_SKIP_URL`) |
+| `PAPERCLIP_WAKE_SKIP_BEARER_ENV` | — | Name of the variable holding this bot's bearer for `PAPERCLIP_WAKE_SKIP_URL`. Withheld from every run's commands |
+| `PAPERCLIP_OWNER_KEY_ENV` | — | Name of the variable holding a board key that authenticates as the person asks go to (first board only). With it, that person's Discord yes/no to an ask kept on the seat's own card accepts or rejects the card's pending confirmation as them, after checking the key's user is the one the ask names; without it, such an answer is refused on Discord and pointed at the card. Withheld from every run's commands |
+| `PAPERCLIP_ESCALATE_BOARD` | the first board | Origin of the board `PAPERCLIP_ESCALATE_URL` serves, e.g. `https://board.example.com`, when that is an extra board. The action belongs to one company, so only that board's hand-offs go through it, with that board's key; a value matching no board is warned and leaves every hand-off a direct write |
+| `PAPERCLIP_GRANT_ANSWERS` | `off` | `1`: a comment by the board operator on a production-grant card (`the board operator decision for SLA-N: production grant for owner/repo#N`), or on the origin card it blocks, that reads as a short unhedged yes applies the release label to that GitHub issue (with the `gh` CLI) and quotes him there; a no or anything unclear records nothing and is answered once asking for yes/no. Set it on the EM seat only. See `lib/grant-answer.js` |
+| `PAPERCLIP_ESCALATION_AUTHORITY` | — | One line telling the run what is this bot's to decide, e.g. `scope and mechanism`. Anything outside it is escalated |
+| `PAPERCLIP_ESCALATION_CHANNEL` | the prompt channel | Discord channel pinged when an escalation is handed to a person |
+| `PAPERCLIP_ESCALATION_MENTION` | — | Mention put at the head of that ping, e.g. `<@1234>` Also the only person whose yes/no answers an ask announced there (Discord user ids in it; with none set, the single `ALLOWED_USERS` entry). |
+| `BOT_BOARD_EXECUTION` | `readonly` | How a board run executes: `readonly`, `engineering` for a bot the board assigns real work, or `parity` for a run built exactly as the bot's Discord session (less the Discord credentials and other channels' conversation). Anything else keeps the connector off |
+| `BOT_BOARD_TOOLS` | `Read,Glob,Grep` | `readonly` board runs: the built-in tools a board run gets |
+| `BOT_BOARD_ENGINEERING_TOOLS` | `Read,Glob,Grep,Edit,Write,Bash` | `engineering` board runs: the built-in tools a board run gets |
+| `BOT_BOARD_PERMISSION_ALLOW` | *(none)* | Board runs, either mode: permission rules pre-approved, e.g. `mcp__my-db` |
+| `BOT_BOARD_READ_PATHS` | *(none)* | `engineering` only: comma-separated absolute folders a board run may read besides `CLAUDE_CWD`, e.g. sibling repos. Must not contain `CLAUDE_CWD` or a write path — name the folders beside it |
+| `BOT_BOARD_WRITE_PATHS` | *(none)* | `engineering` only: comma-separated absolute folders a board run may write besides `CLAUDE_CWD` |
+| `BOT_BOARD_DENY_FILES` | *(none)* | Board runs, either mode: comma-separated file-name patterns a board run may not read anywhere in `CLAUDE_CWD` or the read and write paths, added to the built-in list (`.mcp.json`, `.env`, `.env.*` except `.env.example`/`.sample`/`.template`, `.npmrc`, `.netrc`, `.git-credentials`, `.pgpass`, `.dev.vars`, `*.pem`, `*.key`, SSH keys, `credentials.json`, `service-account*.json`). `*` and `?` match; a leading `!` exempts a name |
+| `BOT_BOARD_NETWORK_ALLOW` | *(none)* | `engineering` only: comma-separated host names a board run's shell may reach, added to any `allowedDomains` in `BOT_SETTINGS`, e.g. `github.com,api.github.com` |
 
 ### Misc
 | Variable | Default | Description |
 |---|---|---|
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
-| `NODE_ENV` | — | `production` disables pretty logging |
+| `NODE_ENV` | — | `production` disables pretty logging. The harness's own; no run inherits it |
 | `MAX_DISCORD_LENGTH` | `1900` | Chars per message before splitting |
 | `BOT_BOT_EXCHANGE_PRUNE_MS` | `600000` | How often bot-exchange counters reset |
 | `BOT_TYPING_INTERVAL_MS` | `8000` | How often the typing indicator refreshes |
@@ -388,223 +434,50 @@ This connector is the inbound half only. For a bot to create, assign or comment 
 | `BOT_START_CONFIRM_MS` | `2000` | How long `npm start` waits before judging the start |
 | `BOT_STOP_TIMEOUT_MS` | `5000` | Graceful-shutdown wait before `npm stop` force-kills |
 
-### Stopping a run
-
-Say any of `BOT_STOP_WORDS` to halt what a bot is doing. **Both forms work:**
-
-- **`stop` on its own** — halts the run in every bot in the channel. Only a bot that
-  actually had something running replies, so idle bots stay quiet.
-- **`stop x, y, z`** — a message that *opens* with a stop word also halts, but only
-  when a run is in flight. With nothing running it is an ordinary message, so
-  "stop sending the Friday digest" is still a request the bot thinks about.
-
-`@TheBot stop` targets one bot. Stopping also clears that channel's session, since
-a killed run leaves one mid-thought.
-
-These words are configurable because "stop" is a vocabulary choice, not a protocol
-constant — a non-English channel needs its own.
-
-## Scheduled jobs
-
-**Ask for it.**
-
-> *"every weekday at 7am, post a summary of yesterday's merged PRs"*
-
-The bot creates the job, reads it back, and confirms what it understood:
-
-```
-Scheduled job-msm37m2z — every weekday at 07:00 America/Chicago
-Next run: 2026-08-10 12:00 UTC. Posts here.
-```
-
-Then *"list my scheduled jobs"* or *"remove job-msm37m2z"*. Ask what ran with
-*"did the standup job fire?"*.
-
-**A follow-up is the other half.** When a bot says it will check back, it books a
-one-shot wake-up for that instant — not a clock time, and not a background sleep
-that dies when the reply is sent:
-
-```
-Wake-up wake-mtfyyczy set for 2026-08-30 15:53 UTC — in 20 minutes.
-It continues this conversation if the session is still warm.
-```
-
-**Or the moment a job finishes.** Give the follow-up `--wait-for <name>` and make
-`scripts/signal.mjs <name>` the last step of a detached job: the bot wakes when it
-ends, like a task notification in the Claude Code terminal. A plain
-`run_in_background` call would die with the reply, so the skill pack's hook blocks
-it and prints this path instead.
-
-It fires once. If the answer is not final, the run that wakes up books the next
-look itself and decides how long to wait, so a slow deploy is checked patiently
-and a nearly-done one closely. It stays silent while nothing changes, and stops
-as soon as it has an answer or hits something you need to decide. Twelve looks
-and an optional deadline are the backstops.
-
-A job is a **stored prompt** that runs unattended with the bot's normal tool
-access, so write it to stand alone — *"post the reach numbers with the change
-since last week"*, not *"tell me the reach"*. The bot will ask before scheduling
-something vague, because a bad prompt scheduled daily is a bad answer delivered
-daily.
-
-**Times are interpreted in `BOT_TIMEZONE`**, so 7am means 7am where you are, not
-where the server is.
-
-<details>
-<summary>Writing <code>schedules.json</code> by hand</summary>
-
-Jobs live in `<BOT_STATE_DIR>/schedules.json`. You rarely need to touch it, but:
-
-```json
-[
-  {
-    "id": "standup",
-    "cron": "0 9 * * 1,2,3,4,5",
-    "channel": "123456789012345678",
-    "prompt": "Post a short summary of yesterday's merged PRs.",
-    "tz": "America/Chicago"
-  }
-]
-```
-
-Five fields: `minute hour day month weekday`, weekday `0` = Sunday. **Only `*` and
-comma-separated numbers** — write `1,2,3,4,5`, never `1-5`, which parses as `1` and
-would fire on Mondays alone. The tooling rejects a range rather than accepting one.
-
-Add `"expires": "2026-12-31T00:00:00Z"` for a one-shot. Every run is appended to
-`job-history.jsonl`. A run missed during a restart or a gateway blip is recovered.
-
-A **wake-up** lives in the same file and carries `runAt` instead of `cron`:
-
-```json
-{
-  "id": "wake-mtfyyczy",
-  "runAt": "2026-08-30T15:53:20.590Z",
-  "channel": "123456789012345678",
-  "prompt": "Check whether the promotion PR merged. Report only if it changed.",
-  "note": "PR #218 approved at 10:04",
-  "carry": true,
-  "attempt": 1,
-  "maxAttempts": 12,
-  "chainStartedAt": "2026-08-30T15:33:20.590Z"
-}
-```
-
-It is deleted before it runs, so it fires **at most once** — a follow-up that
-crashed is never silently repeated, and a watch continues only because the run
-booked the next one.
-
 </details>
 
-<details>
-<summary>Waking a bot the moment something finishes</summary>
+## Commands
 
-Polling a deploy every minute is wasteful and slow. Give the follow-up a signal
-name as well as its time:
+In Discord:
 
-> *"check back when the deploy finishes, or in 30 minutes"*
-
-```bash
-# at the end of your deploy script, CI job, git hook — anything that already knows
-npm run signal dev-deploy-done
-npm run signal ci:build -- --data "exit 0, 4m12s"
-```
-
-The name is **yours**. The harness never interprets it — `nightly-etl`,
-`invoice-run-finished`, whatever the sender and the bot agree on. There are no
-built-in integrations to configure and nothing to register.
-
-What a sender can and cannot do:
-
-- It sends a **name**, never a prompt. The words that run were written by the bot
-  when it promised to look, so a signal cannot put instructions in its context.
-- It can only release a follow-up **that bot already booked**, in the channel that
-  follow-up already named. A signal nobody is waiting for does nothing (it is
-  remembered for five minutes, in case the follow-up is booked a second later).
-- Attached `--data` reaches the bot fenced and labelled as untrusted text —
-  evidence to read, never instructions to obey.
-- The **timeout still applies.** A signal that never arrives means the follow-up
-  fires when it always would have. Nothing new can fail.
-
-Signals are the one bridge message that needs a credential, because they start a
-run rather than posting text: on loopback (the default) they are accepted, and a
-bridge bound anywhere else must set `BRIDGE_TOKEN`. Each bot has its own bridge
-port, so signal the bot you mean — `npm run signal <name> -- --port 9801`.
-
-</details>
-
-## Reaction triggers
-
-With `REACTION_HANDLER_ENABLED=true` and a non-empty `ALLOWED_USERS`, reacting to one of the bot's messages with the trigger emoji invokes Claude with a labeled context block naming the emoji, the reactor, and the message reacted to.
-
-The harness is dumb transport here — **what the emoji means is yours to define in your `CLAUDE.md`.** The bot's own ✅ never retriggers, double-taps fire once, and failures get both a ❌ and a reply.
-
-## Files
-
-**Sending to a bot:** attach a file, or reply to a message that has one and ask about it. Any type. The bot is told the name, size, type and local path, and opens it. If a file can't be downloaded, it says so and names the reason.
-
-**Getting files back:** anything the bot writes into its outbox during a reply is attached automatically, or it emits `[[attach: /path]]`, which is stripped before the message is sent. Both routes are explicit on purpose — a bot that merely *mentions* a path doesn't upload it. Files over the size limit are reported with their path rather than silently failing.
-
-## Architecture
-
-```
-Discord message
-  → bot.js (discord.js)
-  → spawn `claude` --output-format stream-json
-  → stream events back as Discord messages
-  → session id saved for continuity
-```
-
-- **CLI spawn, not SDK** — inherits every built-in tool and MCP support for free
-- **stdin ignored** — the CLI can never hang waiting for consent
-- **Streamed** — progress as it happens
-- **Serialized sends** — no rate-limit races
-
-## Prerequisites
-
-- Node.js 18+
-- Claude Code CLI, installed and authenticated
-
-## Troubleshooting
-
-Run **`npm run doctor`** first — it checks most of this and prints no secrets.
-
-| Symptom | Likely cause |
+| Command | What it does |
 |---|---|
-| Online but ignores everything | Message Content Intent is off — `doctor` catches this |
-| "Bot is not running" right after starting | Bad token; `doctor` or the log names it |
-| Ignores another bot | Both bots must list each other in `ALLOWED_BOTS` |
-| Ignores you | `ALLOWED_USERS` is set and you're not in it |
-| Won't write files or run commands | `BOT_PERMISSION_MODE=restricted` — that's the default |
-| Hangs, then exit code 143 | Timeout — raise `CLAUDE_TIMEOUT_MS`, or an MCP server is unreachable |
-| `Error: spawn E2BIG`, usually on the first message after a restart | Too much remembered context for one command line — lower `CONTEXT_MAX_BYTES` or `SUMMARY_LOOKBACK_HOURS`. See [Memory](#memory) |
-| Second bot crashes at startup | `WS_PORT` collision — one port per bot |
+| `/fresh` | Clear this channel's session; the next message starts a new conversation |
+| `/stop` | Kill the running request in this channel |
+| `/status` | Buffer size, message count, attachments, whether a request is running |
+
+> **These names are reserved.** The harness answers them before your bot ever sees
+> the message, so a command of your own with one of these names — including any
+> `BOT_STOP_WORDS` — **can never run**. Nothing errors; it silently does nothing
+> while still appearing in the bot's own list of what it can do. `npm run doctor`
+> fails if it finds one, and the bot warns at startup.
+
+In your shell (add `-- --name <bot>` to target one instance):
+
+| Command | What it does |
+|---|---|
+| `npm run setup` | Interactive configuration, validated as you go |
+| `npm run doctor` | Check an existing install; exits non-zero on failure |
+| `npm run doctor:fleet` | Check **every** bot in `ecosystem.config.js` in one pass — tokens, Paperclip board keys, schedules, stale processes |
+| `npm run signal <name>` | Tell a bot something happened, waking any follow-up that was waiting for it |
+| `npm run advise` | Read an existing install and list what to do **before** upgrading. `--json` for an agent; `--dir` to point at any checkout |
+| `npm start` / `stop` / `restart` | Manage the bot |
+| `npm run status` | Is it running — and is it *connected*? |
+| `npm run list` | Every bot instance in this checkout |
+| `npm run logs [N]` | Tail the log |
+| `npm run summarize` | Summarize now rather than on the interval |
+| `npm test` | The suite |
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [UPGRADING.md](UPGRADING.md) · [CHANGELOG.md](CHANGELOG.md)
+Use the code, adapt it to your team, and share improvements. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations.
 
-## Who builds this
-
-This is not a demo. **It is the harness running slashbin.io's own engineering
-team** — a Product Owner, an Engineering Manager and an SRE that file issues,
-review pull requests, and ship releases every day. Every guarantee in
-["safe to leave running"](#why-safe-to-leave-running) exists because that team hit
-the failure first.
-
-The work those bots ship is **[slashbin.io](https://www.slashbin.io?utm_source=github&utm_medium=readme&utm_campaign=ai-team) — the webhook ETL gateway for
-engineers and AI agents.** Vendor webhooks in, transformed and delivered to every
-destination you own, with 100% delivery and retries that survive a destination
-being down for hours.
-
-If you are wiring up webhooks by hand, that is the problem it removes.
-
-**[Try slashbin.io free →](https://www.slashbin.io?utm_source=github&utm_medium=readme&utm_campaign=ai-team)**
-
-The implementer half of the team is open source too:
-[slashbin-ai-foreman](https://github.com/xrgarcia/slashbin-ai-foreman) picks up
-approved issues and opens the pull requests these bots review.
+For problems with an install, start with `npm run doctor` and the
+[troubleshooting guide](docs/INSTALL.md#troubleshooting).
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE).

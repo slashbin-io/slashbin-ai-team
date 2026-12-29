@@ -108,7 +108,8 @@ check("every session spawn loads the pack", () => {
 });
 
 check("a missing pack directory is skipped, not fatal", () => {
-  const fn = /function skillPackArgs\(\)[\s\S]*?\n}/.exec(bot)[0];
+  // Both runtimes take their packs from skillPacks(): Claude as --plugin-dir, Codex as hooks and skills.
+  const fn = /function skillPacks\(\)[\s\S]*?\n}/.exec(bot)[0];
   assert.ok(/existsSync\(d\)/.test(fn), "a deleted or unbuilt pack must not break every message");
 });
 
@@ -126,7 +127,7 @@ console.log("\nThe contract the pack depends on");
 check("the harness publishes resolved paths for skills to read", () => {
   for (const v of ["BOT_STATE_DIR", "BOT_SUMMARIES_DIR", "BOT_ATTACHMENTS_DIR",
                    "BOT_OUTBOX_DIR", "BOT_BUFFER_FILE", "BOT_SESSIONS_FILE"]) {
-    assert.ok(new RegExp(`cleanEnv\\.${v} =`).test(bot),
+    assert.ok(new RegExp(`\\b${v}: `).test(bot),
       `${v} is not published — a pack skill would have to hardcode it, which is the bug this pack exists to end`);
   }
 });
@@ -157,7 +158,7 @@ check("it distinguishes 'searched and found nothing' from 'never searched'", () 
 check("it searches all five stores", () => {
   const src = readFileSync(join(PACK, "bin/recall.mjs"), "utf8");
   for (const v of ["BOT_SUMMARIES_DIR", "BOT_BUFFER_FILE", "BOT_ATTACHMENTS_DIR",
-                   "BOT_SESSIONS_FILE", "BOT_JOB_HISTORY_FILE"]) {
+                   "BOT_SESSIONS_FILE", "BOT_STATE_DIR"]) {
     assert.ok(src.includes(v), `${v} is never read — that store would be silently skipped`);
   }
 });

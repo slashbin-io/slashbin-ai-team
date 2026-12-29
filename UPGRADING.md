@@ -1,5 +1,17 @@
 # Upgrading
 
+[README](README.md) · [All documentation](README.md#documentation-table-of-contents)
+
+## Contents
+
+- [Before you upgrade, from any version](#before-you-upgrade-from-any-version)
+- [2.8.x → 3.0.0](#28x--300)
+- [2.2.x → 2.3.0](#22x--230)
+- [2.2.0 → 2.2.1](#220--221)
+- [2.1.x → 2.2.0](#21x--220)
+- [1.x → 2.0.0](#1x--200)
+- [Checklist](#checklist)
+
 Newest first. Each entry says whether you have to do anything, and exactly what.
 
 ---
@@ -29,6 +41,41 @@ there are blockers, so it drops into a script.
 
 No credential value is ever printed; tokens are referred to by the name of the variable
 they come from.
+
+---
+
+## 2.8.x → 3.0.0
+
+**A Discord-only bot has nothing to set.** A bot on a Paperclip board has two settings to
+choose. This is a large release: 2.9.0 was never published on its own, so its changes
+arrive here too.
+
+### Your schedules move, once
+
+On the first start each bot reads its old `schedules.json` and from then on keeps its
+schedules, seen channels and checkpoints in `BOT_RECORD_DIR`, by default a folder under
+`~/.local/state/slashbin-ai-team/`. The old file is left where it was and is not read again.
+
+- **Bots that shared one state folder shared one list.** Each now has its own copy. Remove
+  from each bot the jobs that are not its own, or they run twice.
+- **Back up the new folder**, not the old file.
+- A `schedules.json` that is not valid is refused and named in the log. Repair it and restart.
+- To go back to 2.8, the old file still holds the list as it was on upgrade day.
+
+### In `bypass` mode, a run can still change those files
+
+As before, a bot in `bypass` mode can run any command its user can. The bot now says so at
+start. `BOT_CONFINE=true` (Linux, needs bubblewrap; not with `BOT_RUNTIME=codex` yet) keeps every run away from them.
+
+### Paperclip boards: the model starts less often
+
+| Setting | New default | To keep 2.x |
+|---|---|---|
+| `PAPERCLIP_INTAKE` | every status but `backlog` | `all` |
+| `PAPERCLIP_REWAKE` | `off` | `4` |
+
+A value the bot cannot read turns the board connector off. See
+[Model-work triggers](docs/model-work-triggers.md).
 
 ---
 

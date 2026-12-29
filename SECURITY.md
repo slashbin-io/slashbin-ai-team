@@ -1,5 +1,16 @@
 # Security Policy
 
+[README](README.md) · [All documentation](README.md#documentation-table-of-contents)
+
+## Contents
+
+- [Reporting a vulnerability](#reporting-a-vulnerability)
+- [What this software actually does — read this before reporting](#what-this-software-actually-does--read-this-before-reporting)
+  - [In scope — please report these](#in-scope--please-report-these)
+  - [Out of scope — these are configuration, not vulnerabilities](#out-of-scope--these-are-configuration-not-vulnerabilities)
+- [Supported versions](#supported-versions)
+- [Hardening checklist](#hardening-checklist)
+
 ## Reporting a vulnerability
 
 **Please do not open a public issue for a security problem.**
@@ -38,6 +49,8 @@ stating plainly.
 
 - **`BOT_PERMISSION_MODE=bypass` allows arbitrary command execution.** That is
   what it is for, it is not the default, and it logs a warning on every start.
+  An unconfined run with a shell can write any file the bot's user can, the bot's
+  own schedules (`BOT_RECORD_DIR`) included. `BOT_CONFINE=true` prevents that.
 - **An empty `ALLOWED_USERS` allows every Discord user who can reach the bot.**
   Also warned about on every start; set `BOT_REQUIRE_ALLOWLIST=true` to refuse to
   start without one.
@@ -49,6 +62,7 @@ stating plainly.
 
 | Version | Supported |
 |---|---|
+| 3.x | Yes |
 | 2.x | Yes |
 | 1.x | No — upgrade (see `UPGRADING.md`) |
 

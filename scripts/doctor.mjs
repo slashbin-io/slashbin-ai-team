@@ -80,7 +80,7 @@ if (PER_BOT_ENV) {
 // operator actually has and the one nothing used to answer.
 results.push(checkBillingKeyAbsent(process.env));
 if (!PER_BOT_ENV) { const resolveOwn = checkResolveOwn(process.env); if (resolveOwn) results.push(resolveOwn); }
-results.push(checkScheduleCadence(process.env.BOT_STATE_DIR, process.env.BOT_HISTORY_DIR, HARNESS, SESSION_TIMEOUT_MS));
+results.push(checkScheduleCadence(process.env.BOT_STATE_DIR, process.env.BOT_HISTORY_DIR, HARNESS, SESSION_TIMEOUT_MS, process.env.BOT_NAME || "bot"));
 results.push(checkRunningCodeFresh(HARNESS, process.env.BOT_NAME));
 results.push(...checkEcosystem(ECOSYSTEM, HARNESS));
 

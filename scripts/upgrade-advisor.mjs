@@ -168,7 +168,20 @@ function botStateRoot(b) {
   return resolve(DIR, b.stateDir || b.historyDir || ".bot-history");
 }
 
+// From 3.0 an install without a company record keeps each bot's list under local-record
+// (lib/local-record.js, repeated here because this file imports nothing from the repo).
 function schedulesOf(b) {
+  const dir = join(botStateRoot(b), "local-record");
+  const own = `schedules%2F${String(b.name === "(single-bot)" ? "bot" : b.name).replace(/[^A-Za-z0-9._-]/g, "_")}`;
+  const kept = existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith(".json") && (n === `${own}.json` || n.startsWith(`${own}%2F`))).sort() : [];
+  if (kept.length) {
+    const file = kept.length === 1 ? join(dir, kept[0]) : dir;
+    try {
+      return { file, jobs: kept.flatMap((n) => JSON.parse(readFileSync(join(dir, n), "utf8")).value?.jobs ?? []) };
+    } catch (e) {
+      return { file, jobs: [], error: e.message };
+    }
+  }
   const file = join(botStateRoot(b), "schedules.json");
   if (!existsSync(file)) return { file, jobs: [] };
   try {
@@ -256,7 +269,7 @@ for (const [, group] of scheduleGroups) {
     inRepo
       ? `${jobs.length} job(s) live at ${file}, which is INSIDE the git working tree. A \`git clean -x\` or a re-clone destroys them, and a schedule that silently stops firing is a failure nobody notices.`
       : `${jobs.length} job(s) live at ${file}. The path depends on BOT_STATE_DIR/BOT_HISTORY_DIR, so backing up the wrong directory is a failure that looks like success.`,
-    `cp ${file} ${file}.bak`,
+    `cp -r ${file} ${file}.bak`,
     { file, jobCount: jobs.length, insideGitTree: inRepo },
   );
 }

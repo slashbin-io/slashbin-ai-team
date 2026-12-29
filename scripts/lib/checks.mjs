@@ -359,19 +359,20 @@ const { botSurfaces } = require_("../../lib/surfaces.js");
  * it stays a check because on any earlier version it IS one, and because a job
  * tighter than its own runtime overlaps itself regardless of version.
  */
-export function checkScheduleCadence(stateDir, historyDir, harnessDir, sessionTimeoutMs) {
+export function checkScheduleCadence(stateDir, historyDir, harnessDir, sessionTimeoutMs, botName = "bot") {
   const { jobsTighterThanTimeout } = require_("../../lib/cron-cadence.js");
+  const { keptSchedules } = require_("../../lib/local-record.js");
   const root = resolve(stateDir || historyDir || join(harnessDir, ".bot-history"));
-  const file = join(root, "schedules.json");
-  // The list lives in the company record now; a leftover local file is the pre-import copy, still checked when present.
-  if (!existsSync(file)) return ok("Scheduled jobs", "kept in the company record (cadence is not checked from here)");
+  // The list this bot keeps on this machine, else the file an older version left, which is checked until it is imported.
+  const kept = keptSchedules(root, botName);
+  const file = kept?.file ?? join(root, "schedules.json");
+  if (!kept && !existsSync(file)) return ok("Scheduled jobs", "none on this machine (a list in the company record is not checked from here)");
 
-  let jobs;
-  try {
-    jobs = JSON.parse(readFileSync(file, "utf8"));
-  } catch (e) {
-    return warn("Scheduled jobs", `${file} could not be parsed (${e.message})`,
-      "The scheduler will treat this as no jobs at all. Fix the JSON or the schedules are silently gone.");
+  let jobs = kept?.jobs, error = kept?.error;
+  if (!kept) { try { jobs = JSON.parse(readFileSync(file, "utf8")); } catch (e) { error = e.message; } }
+  if (error) {
+    return warn("Scheduled jobs", `${file} could not be parsed (${error})`,
+      "No scheduled job runs while this file is damaged. Fix the JSON, or restore it from a backup.");
   }
   const count = Array.isArray(jobs) ? jobs.length : 0;
   if (!count) return ok("Scheduled jobs", "none configured");
@@ -607,7 +608,7 @@ export async function checkFleet(file, harnessDir, env = process.env) {
     out.push({ ...checkAllowlist(b.allowedUsers), name: `${label}: ALLOWED_USERS` });
     out.push({ ...checkStateDir(b.stateDir, b.historyDir, harnessDir), name: `${label}: state dir` });
     out.push({
-      ...checkScheduleCadence(b.stateDir, b.historyDir, harnessDir, b.sessionTimeoutMs || Number(env.SESSION_TIMEOUT_MS) || 30 * 60 * 1000),
+      ...checkScheduleCadence(b.stateDir, b.historyDir, harnessDir, b.sessionTimeoutMs || Number(env.SESSION_TIMEOUT_MS) || 30 * 60 * 1000, b.name),
       name: `${label}: schedules`,
     });
     out.push({ ...checkRunningCodeFresh(harnessDir, b.name), name: `${label}: running code` });

@@ -70,10 +70,10 @@ if (SUMMARIZE_CHANNELS.length === 0) {
 }
 
 // --- Checkpoint tracking ---
-// The checkpoints live in the company record, shared with the bot's own summarizer
+// The checkpoints live in the company record (or in STATE_DIR/local-record without one), shared with the bot's own summarizer
 // (lib/channel-state.js); the old local file is read once to seed the record. This
 // script needs the same record settings as the bot (run it under the bot's secrets).
-const channelState = createChannelState({ bot: process.env.BOT_NAME || "bot", legacyCheckpointFile: CHECKPOINT_FILE });
+const channelState = createChannelState({ bot: process.env.BOT_NAME || "bot", stateDir: STATE_DIR, legacyCheckpointFile: CHECKPOINT_FILE });
 
 // --- Discord message fetching ---
 // Fetches all messages after a given snowflake ID, paginating as needed
@@ -186,7 +186,7 @@ async function main() {
 
   // A checkpoint that cannot be read is not an empty one: summarizing from the start would write every day twice.
   if (!channelState.configured || !(await channelState.loadMarks())) {
-    console.error("The checkpoints could not be read from the company record (is it configured for this bot?). Nothing was summarized.");
+    console.error("The checkpoints could not be read (company record settings are all or none: is one missing for this bot?). Nothing was summarized.");
     client.destroy();
     process.exit(1);
   }

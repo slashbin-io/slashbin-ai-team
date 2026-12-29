@@ -206,7 +206,7 @@ where the server is.
 <summary>The shape of a job</summary>
 
 Each bot keeps its own list (in private-channel mode, one per channel folder), written only by
-the bot. It lives on the bot's machine under `BOT_STATE_DIR/local-record`, or in a company record
+the bot. It lives on the bot's machine under `BOT_RECORD_DIR`, or in a company record
 service when `COMPANY_RECORD_BASE_URL`, `COMPANY_RECORD_READ_TOKEN` and
 `SLASHBIN_STATE_SIGNING_KEY__TEAM_BOT` are all set. Setting only some of the three is refused: no
 job runs until the rest are set or all are removed. You never edit them by hand: ask the

@@ -293,7 +293,7 @@ check("a board run drops every memory variable and denies the path each one name
   // Second passes on 0f2539f and 1bf0c97: with the default CLAUDE_CWD a board
   // run's Read tool sat next to the bot's .env and every instance's log. The
   // harness folder (and the folder dotenv reads from) is denied whole.
-  assert.match(denied, /return \[\.\.\.privateMemoryPaths\(\), STATE_DIR, OUTBOX_DIR, \.\.\.new Set\(\[__dirname, process\.cwd\(\)\]\)\];/,
+  assert.match(denied, /return \[\.\.\.privateMemoryPaths\(\), STATE_DIR, OUTBOX_DIR, \.\.\.\(RECORD_DIR \? \[RECORD_DIR\] : \[\]\), \.\.\.new Set\(\[__dirname, process\.cwd\(\)\]\)\];/,
     "the outbox, state folder or harness folder is readable to a board run");
   assert.match(src, /noBufferContext: true/, "the Paperclip run no longer marks itself as a board run");
 });

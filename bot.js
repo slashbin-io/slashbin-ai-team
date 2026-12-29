@@ -1,6 +1,7 @@
 require("dotenv").config();
 const jobRuns = require("./lib/job-runs");
-const { ScheduleStore } = require("./lib/schedule-store");
+const { ScheduleStore, keepsLocal } = require("./lib/schedule-store");
+const { recordDir, recordProblem } = require("./lib/local-record");
 const scheduleRequests = require("./lib/schedule-requests");
 const { Client, GatewayIntentBits, Partials } = require("discord.js");
 const { spawn } = require("child_process");
@@ -158,6 +159,9 @@ const STATE_DIR = process.env.BOT_STATE_DIR
       ? process.env.BOT_STATE_DIR
       : join(__dirname, process.env.BOT_STATE_DIR))
   : HISTORY_DIR;
+// Where an install with no company record keeps its schedules and markers; null with one.
+// Outside every folder a run can write (checked below, once those are all known).
+const RECORD_DIR = keepsLocal() ? recordDir(STATE_DIR) : null;
 
 // Board attempts: each one's worker, output and end, under the state folder.
 const attempts = createAttempts(STATE_DIR);
@@ -229,12 +233,14 @@ function permissionArgs(kind = "session", attachmentsDir = ATTACHMENTS_DIR) {
     return boardArgs({ tools: BOARD_POLICY.tools, allow: [BOARD_POLICY.allow, ...boardEngineeringRules(CLAUDE_CWD, BOARD_POLICY)], cwd: CLAUDE_CWD,
       deny: [PERMISSION_DENY, ...privateMemoryDeny(boardReadDeniedPaths(), BOARD_ENGINEERING ? ["Read", "Edit"] : ["Read"])].filter(Boolean) });
   }
+  // The bot's own records are never a run's to edit: it asks through a request file.
+  const deny = [PERMISSION_DENY, ...(RECORD_DIR ? privateMemoryDeny([RECORD_DIR], ["Edit"]) : [])].filter(Boolean);
   if (PERMISSION_MODE === "bypass") {
     // Deny rules still hold under bypass (measured): nothing prompts, but a denied
-    // tool or path stays denied. Unset, the argv is the historical one.
+    // tool or path stays denied. With no rule, the argv is the historical one.
     return [
       "--allow-dangerously-skip-permissions", "--dangerously-skip-permissions",
-      ...(PERMISSION_DENY ? ["--disallowedTools", PERMISSION_DENY] : []),
+      ...(deny.length ? ["--disallowedTools", ...deny] : []),
     ];
   }
   return [
@@ -249,7 +255,7 @@ function permissionArgs(kind = "session", attachmentsDir = ATTACHMENTS_DIR) {
     // The bot's own uploads folder is always readable; dontAsk would deny it.
     "--allowedTools", attachmentReadRule(attachmentsDir),
     ...(PERMISSION_ALLOW ? [PERMISSION_ALLOW] : []),
-    ...(PERMISSION_DENY ? ["--disallowedTools", PERMISSION_DENY] : []),
+    ...(deny.length ? ["--disallowedTools", ...deny] : []),
   ];
 }
 
@@ -641,7 +647,7 @@ const BUFFER_FILE = join(STATE_DIR, "buffer.txt");
 // Declared here with the other state paths rather than beside the scheduler:
 // spawnClaude publishes these to the child env, and a path declared further down
 // the file is a temporal-dead-zone error waiting for the first message.
-// The schedules list lives in the company record, or in STATE_DIR/local-record without one (lib/schedule-store.js).
+// The schedules list lives in the company record, or in RECORD_DIR without one (lib/schedule-store.js).
 // This is the file it used to live in, read only by the one-time import; SCHEDULES_VIEW is what a run reads (rebuilt before every run).
 const SCHEDULES_FILE = join(STATE_DIR, "schedules.json");
 const SCHEDULES_VIEW = join(STATE_DIR, "schedules-view.json");
@@ -956,6 +962,14 @@ try {
     'BOT_TIMEZONE is not a valid IANA timezone name (expected e.g. "Europe/London", "America/New_York", "UTC")'
   );
   process.exit(EXIT_CONFIG);
+}
+
+if (RECORD_DIR) {
+  const problem = recordProblem(RECORD_DIR, [CLAUDE_CWD, STATE_DIR, HISTORY_DIR, ATTACHMENTS_DIR, OUTBOX_DIR, ...CONFINE.write, ...BOARD_POLICY.writePaths]);
+  if (problem) {
+    log.fatal(problem);
+    process.exit(EXIT_CONFIG);
+  }
 }
 
 // Opt-in strict mode. Default stays permissive so "invite the bot and talk to it"
@@ -1611,7 +1625,7 @@ function privateMemoryPaths() {
 // those files one by one kept missing one. A bot that leaves CLAUDE_CWD at the
 // harness folder therefore gives its board runs nothing to read.
 function boardDeniedPaths() {
-  return [...privateMemoryPaths(), STATE_DIR, OUTBOX_DIR, ...new Set([__dirname, process.cwd()])];
+  return [...privateMemoryPaths(), STATE_DIR, OUTBOX_DIR, ...(RECORD_DIR ? [RECORD_DIR] : []), ...new Set([__dirname, process.cwd()])];
 }
 // What one board run cannot read: the folders above, the other copies of the
 // memory where it lies in a git repository (its history and each worktree's
@@ -3261,6 +3275,7 @@ async function ensureSchedulesLoaded() {
     if (scheduleStore.isLoaded(scope)) continue;
     await scheduleStore.load(scope, { legacyFile: scope == null ? SCHEDULES_FILE : privateChannels.channelPaths(STATE_DIR, scope).schedules });
   }
+  if (scheduleScopes().every((scope) => scheduleStore.isLoaded(scope))) await scheduleStore.closeImport();
 }
 // The jobs one run's view shows: those of its scope.
 function scheduleJobsFor(scope) {

@@ -3,12 +3,12 @@
  * (lib/local-record.js behind lib/schedule-store.js). Temporary folders only; the
  * network client is replaced by one that fails the test when it is called.
  */
-const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync, utimesSync } = require("fs");
+const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync } = require("fs");
 const { spawnSync } = require("child_process");
 const { join } = require("path");
 const os = require("os");
 const assert = require("assert");
-const { LocalRecord, DIR_NAME, keptSchedules } = require("../lib/local-record");
+const { LocalRecord, recordDir, recordProblem, keptSchedules } = require("../lib/local-record");
 const { ScheduleStore } = require("../lib/schedule-store");
 const { createChannelState } = require("../lib/channel-state");
 
@@ -25,15 +25,18 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
 (async () => {
   console.log("\nLocal record — an install with no company record");
   const root = mkdtempSync(join(os.tmpdir(), "local-record-"));
+  // Every record folder in this file, a child process's too, is under the temporary folder.
+  process.env.XDG_STATE_HOME = join(root, "state-home");
+  delete process.env.BOT_RECORD_DIR;
   let n = 0;
   const fresh = () => { const d = join(root, `s${n++}`); mkdirSync(d); return d; };
   const mk = (stateDir, over = {}) => new ScheduleStore({ env: {}, bot: "b", log: quiet, fetchImpl: NO_NETWORK, stateDir, ...over });
-  const scheduleFile = (d) => join(d, DIR_NAME, "schedules%2Fb.json");
+  const scheduleFile = (d) => join(recordDir(d), "schedules%2Fb.json");
 
   await check("none of the three settings: jobs are saved here and a restarted bot loads them", async () => {
     const d = fresh(), a = mk(d);
     assert.ok(a.configured);
-    assert.strictEqual(a.where, join(d, DIR_NAME));
+    assert.strictEqual(a.where, recordDir(d));
     assert.strictEqual(await a.load(), true);
     a.mutate(null, (jobs) => [...jobs, job("standup")]);
     assert.strictEqual(await a.flush(), true);
@@ -41,7 +44,7 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
     await b.load();
     assert.deepStrictEqual(ids(b.jobs()), ["standup"]);
     assert.strictEqual(statSync(scheduleFile(d)).mode & 0o777, 0o600);
-    assert.strictEqual(statSync(join(d, DIR_NAME)).mode & 0o777, 0o700);
+    assert.strictEqual(statSync(recordDir(d)).mode & 0o777, 0o700);
   });
 
   await check("some but not all of the settings is refused, whichever is missing, and nothing is written here", async () => {
@@ -51,7 +54,7 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
       const s = mk(d, { env });
       assert.strictEqual(s.configured, false);
       assert.strictEqual(await s.load(), false);
-      assert.ok(!existsSync(join(d, DIR_NAME)));
+      assert.ok(!existsSync(recordDir(d)));
     }
   });
 
@@ -60,7 +63,7 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
     const s = mk(d, { env: Object.fromEntries(VARS.map((v) => [v, "http://127.0.0.1:1"])) });
     assert.strictEqual(s.where, "company record");
     assert.strictEqual(await s.load(), false, "the stand-in network refuses");
-    assert.ok(!existsSync(join(d, DIR_NAME)));
+    assert.ok(!existsSync(recordDir(d)));
   });
 
   await check("an older version's schedules file is imported once; later edits to it change nothing", async () => {
@@ -90,16 +93,83 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
     assert.deepStrictEqual(ids(s.jobs()), ["back"]);
   });
 
+  await check("an old file that is not a list of jobs is refused, not read as empty", async () => {
+    for (const text of ["{}", "null", '{"jobs":"bad"}', '[null,1,"bad"]', "[[]]"]) {
+      const d = fresh(), legacyFile = join(d, "schedules.json");
+      writeFileSync(legacyFile, text);
+      assert.strictEqual(await mk(d).load(null, { legacyFile }), false, text);
+      assert.ok(!existsSync(scheduleFile(d)), text);
+    }
+    const d = fresh(), legacyFile = join(d, "schedules.json");
+    writeFileSync(legacyFile, JSON.stringify({ jobs: [job("wrapped")] }));
+    const s = mk(d);
+    assert.strictEqual(await s.load(null, { legacyFile }), true);
+    assert.deepStrictEqual(ids(s.jobs()), ["wrapped"]);
+  });
+
+  await check("an old file that turns up after the first start is never imported, for a new channel's list either", async () => {
+    const d = fresh(), legacyFile = join(d, "schedules.json");
+    const a = mk(d);
+    assert.strictEqual(await a.load(null, { legacyFile }), true);
+    await a.closeImport();
+    writeFileSync(legacyFile, JSON.stringify([job("planted")]));
+    const b = mk(d);
+    for (const scope of [null, "222"]) {
+      assert.strictEqual(await b.load(scope, { legacyFile }), true);
+      assert.deepStrictEqual(b.jobs(scope), []);
+    }
+    const { ShardedRecord } = require("../lib/sharded-record");
+    const open = async (legacy) => { const r = new ShardedRecord({ store: mk(d), bot: "b", name: "answers", buckets: 2, log: quiet, legacy }); assert.strictEqual(await r.open(), true); return r; };
+    await open(() => null);
+    assert.strictEqual((await open(() => ({ planted: 1 }))).map.size, 0);
+  });
+
+  await check("the record folder is outside the state folder, and one inside a run's folder is a problem", () => {
+    const d = fresh(), work = fresh();
+    assert.ok(!recordDir(d).startsWith(d));
+    assert.notStrictEqual(recordDir(d), recordDir(work));
+    assert.strictEqual(recordDir(d + "/"), recordDir(d));
+    assert.strictEqual(recordDir(d, { XDG_STATE_HOME: "relative" }).startsWith(join(os.homedir(), ".local", "state")), true);
+    assert.strictEqual(recordDir(d, { BOT_RECORD_DIR: "~/kept" }), join(os.homedir(), "kept"));
+    assert.strictEqual(recordProblem(recordDir(d), [d, work, undefined]), null);
+    assert.strictEqual(recordProblem(work + "-beside", [work]), null);
+    symlinkSync(work, join(root, "alias"));
+    for (const dir of [work, join(work, "deep", "er"), join(root, "alias", "x")]) assert.match(recordProblem(dir, [d, work]), /BOT_RECORD_DIR/);
+  });
+
+  await check("the bot refuses to start on a record folder a run can write, and passes that point on one it cannot", () => {
+    const d = fresh(), work = fresh();
+    const start = (dir) => spawnSync(process.execPath, [join(__dirname, "..", "bot.js")], { cwd: d, encoding: "utf8", timeout: 30_000,
+      env: { PATH: process.env.PATH, HOME: root, DISCORD_TOKEN: "x", BOT_STATE_DIR: d, CLAUDE_CWD: work, BOT_RECORD_DIR: dir, BOT_TIMEZONE: "UTC", BOT_REQUIRE_ALLOWLIST: "true" } });
+    const bad = start(join(work, "kept"));
+    assert.strictEqual(bad.status, 78, bad.stdout + bad.stderr);
+    assert.match(bad.stdout + bad.stderr, /set BOT_RECORD_DIR to a folder outside/);
+    const good = start(join(root, "kept-outside"));
+    assert.strictEqual(good.status, 78, "stops at the next check, the allowlist");
+    assert.match(good.stdout + good.stderr, /ALLOWED_USERS is empty/);
+    assert.doesNotMatch(good.stdout + good.stderr, /BOT_RECORD_DIR/);
+  });
+
+  await check("doctor fails a record folder a run can write, passes one it cannot, and says nothing with a company record", async () => {
+    const { checkRecordDir } = await import("../scripts/lib/checks.mjs");
+    const d = fresh(), work = fresh();
+    const at = (dir, env = {}) => checkRecordDir(d, null, work, d, { BOT_RECORD_DIR: dir, ...env });
+    assert.strictEqual(at(join(root, "kept-outside")).status, "pass");
+    assert.strictEqual(at(join(work, "kept")).status, "fail");
+    assert.strictEqual(at(join(d, "kept")).status, "fail");
+    assert.strictEqual(at(join(work, "kept"), Object.fromEntries(VARS.map((v) => [v, "x"]))), null);
+  });
+
   await check("a damaged kept file is refused, never overwritten", async () => {
     for (const text of ["", "{", "null", "[]", '{"version":0,"value":{}}', '{"version":2}']) {
       const d = fresh();
-      mkdirSync(join(d, DIR_NAME));
+      mkdirSync(recordDir(d), { recursive: true });
       writeFileSync(scheduleFile(d), text);
       const s = mk(d);
       assert.strictEqual(await s.load(), false, text);
-      await assert.rejects(new LocalRecord({ stateDir: d }).set("schedules/b", {}, 0), /unreadable file/);
+      await assert.rejects(new LocalRecord({ dir: recordDir(d) }).set("schedules/b", {}, 0), /unreadable file/);
       assert.strictEqual(readFileSync(scheduleFile(d), "utf8"), text);
-      assert.deepStrictEqual(readdirSync(join(d, DIR_NAME)), ["schedules%2Fb.json"], "a lock or temporary file was left");
+      assert.deepStrictEqual(readdirSync(recordDir(d)), ["schedules%2Fb.json"], "a lock or temporary file was left");
     }
   });
 
@@ -118,20 +188,20 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
     const script = `
       const { LocalRecord } = require(${JSON.stringify(join(__dirname, "..", "lib", "local-record.js"))});
       const { spawn } = require("child_process");
-      const add = async (tag) => { const r = new LocalRecord({ stateDir: ${JSON.stringify(d)} });
+      const add = async (tag) => { const r = new LocalRecord({ dir: ${JSON.stringify(recordDir(d))} });
         for (let i = 0; i < 40; i++) for (;;) { const row = await r.get("k"); const v = row?.value ?? []; if ((await r.set("k", [...v, tag + i], row?.version ?? 0)).ok) break; } };
       if (process.argv[1] === "child") add("c"); else { const c = spawn(process.execPath, ["-e", process.env.SCRIPT, "child"], { stdio: "inherit" }); add("p"); c.on("exit", (code) => { process.exitCode = code; }); }`;
     const r = spawnSync(process.execPath, ["-e", script], { env: { ...process.env, SCRIPT: script }, encoding: "utf8", timeout: 30_000 });
     assert.strictEqual(r.status, 0, r.stderr);
-    const row = await new LocalRecord({ stateDir: d }).get("k");
+    const row = await new LocalRecord({ dir: recordDir(d) }).get("k");
     assert.strictEqual(new Set(row.value).size, 80);
     assert.strictEqual(row.version, 80);
   });
 
   await check("a lock left by a dead process is taken over; a live one is waited for, then reported", async () => {
-    const d = fresh(), rec = new LocalRecord({ stateDir: d, lockWaitMs: 60 });
+    const d = fresh(), rec = new LocalRecord({ dir: recordDir(d), lockWaitMs: 60 });
     await rec.set("k", 1, 0);
-    const lock = join(d, DIR_NAME, "k.json.lock");
+    const lock = join(recordDir(d), "k.json.lock");
     writeFileSync(lock, "");
     await assert.rejects(rec.set("k", 2, 1), /locked/);
     assert.strictEqual((await rec.get("k")).value, 1);
@@ -143,9 +213,9 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
 
   await check("a key cannot name a file outside the folder", async () => {
     const d = fresh();
-    await new LocalRecord({ stateDir: d }).set("../../escape/x", 1, 0);
-    assert.deepStrictEqual(readdirSync(d), [DIR_NAME]);
-    assert.strictEqual(readdirSync(join(d, DIR_NAME)).length, 1);
+    await new LocalRecord({ dir: recordDir(d) }).set("../../escape/x", 1, 0);
+    assert.deepStrictEqual(readdirSync(d), [], "something was written in the state folder");
+    assert.strictEqual(readdirSync(recordDir(d)).length, 1);
   });
 
   await check("seen channels and checkpoints survive a restart, seeded once from the older files", async () => {
@@ -155,19 +225,19 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
     const a = make();
     assert.ok(a.configured);
     assert.strictEqual(await a.loadMarks(), true);
-    const kept = JSON.parse(readFileSync(join(d, DIR_NAME, "state%2Fb%2Fcheckpoints.json"), "utf8"));
+    const kept = JSON.parse(readFileSync(join(recordDir(d), "state%2Fb%2Fcheckpoints.json"), "utf8"));
     assert.ok(JSON.stringify(kept.value).includes("100"));
     rmSync(marks);
     assert.strictEqual(await make().loadMarks(), true);
   });
 
   await check("doctor reads the list kept here: every channel folder's, this bot's only", async () => {
-    const d = fresh(), rec = new LocalRecord({ stateDir: d });
-    assert.strictEqual(keptSchedules(d, "b"), null);
+    const d = fresh(), rec = new LocalRecord({ dir: recordDir(d) });
+    assert.strictEqual(keptSchedules(recordDir(d), "b"), null);
     await rec.set("schedules/b", { jobs: [job("one")] }, 0);
     await rec.set("schedules/b/222", { jobs: [job("two", { cron: "*/5 * * * *" })] }, 0);
     await rec.set("schedules/bb", { jobs: [job("other")] }, 0);
-    assert.deepStrictEqual(ids(keptSchedules(d, "b").jobs).sort(), ["one", "two"]);
+    assert.deepStrictEqual(ids(keptSchedules(recordDir(d), "b").jobs).sort(), ["one", "two"]);
     const { checkScheduleCadence } = await import("../scripts/lib/checks.mjs");
     assert.match(checkScheduleCadence(d, null, d, 1_800_000, "b").detail, /2 job/);
     writeFileSync(scheduleFile(d), "{");
@@ -178,6 +248,7 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
     const read = (f) => readFileSync(join(__dirname, "..", f), "utf8");
     assert.match(read("bot.js"), /new ScheduleStore\(\{ bot: BOT_NAME, log, stateDir: STATE_DIR \}\)/);
     assert.match(read("bot.js"), /createChannelState\(\{ bot: BOT_NAME, log, stateDir: STATE_DIR,/);
+    assert.match(read("bot.js"), /privateMemoryDeny\(\[RECORD_DIR\], \["Edit"\]\)/);
     assert.match(read("summarize.js"), /createChannelState\(\{[^}]*stateDir: STATE_DIR,/);
   });
 

@@ -21,6 +21,8 @@ const { readFileSync, existsSync, readdirSync } = require("fs");
 const { join } = require("path");
 const summarizeCore = require("./lib/summarize-core");
 const { createChannelState } = require("./lib/channel-state");
+const { keepsLocal } = require("./lib/schedule-store");
+const { recordDir, recordProblem } = require("./lib/local-record");
 const { channelGroups } = require("./lib/private-channels");
 const { summarizerArgs } = require("./lib/permission-mode");
 const { resolveRuntime } = require("./lib/runtime");
@@ -69,8 +71,14 @@ if (SUMMARIZE_CHANNELS.length === 0) {
   process.exit(1);
 }
 
+const RECORD_PROBLEM = keepsLocal() ? recordProblem(recordDir(STATE_DIR), [CLAUDE_CWD, STATE_DIR, HISTORY_DIR]) : null;
+if (RECORD_PROBLEM) {
+  console.error(RECORD_PROBLEM);
+  process.exit(1);
+}
+
 // --- Checkpoint tracking ---
-// The checkpoints live in the company record (or in STATE_DIR/local-record without one), shared with the bot's own summarizer
+// The checkpoints live in the company record (or in the bot's record folder without one, lib/local-record.js), shared with the bot's own summarizer
 // (lib/channel-state.js); the old local file is read once to seed the record. This
 // script needs the same record settings as the bot (run it under the bot's secrets).
 const channelState = createChannelState({ bot: process.env.BOT_NAME || "bot", stateDir: STATE_DIR, legacyCheckpointFile: CHECKPOINT_FILE });

@@ -33,7 +33,9 @@
  */
 
 import { readFileSync, existsSync, statSync, readdirSync } from "fs";
-import { join, resolve, dirname } from "path";
+import { basename, join, isAbsolute, resolve, dirname } from "path";
+import { createHash } from "crypto";
+import { homedir } from "os";
 import { fileURLToPath } from "url";
 import { execFileSync } from "child_process";
 
@@ -119,6 +121,7 @@ function parseBots(text) {
       tokenVar: tokenRef ? tokenRef[1] : null,
       permissionMode: pick("BOT_PERMISSION_MODE"),
       stateDir: pick("BOT_STATE_DIR"),
+      recordDir: pick("BOT_RECORD_DIR"),
       historyDir: pick("BOT_HISTORY_DIR"),
       wsPort: pick("WS_PORT"),
       claudeCwd: pick("CLAUDE_CWD"),
@@ -168,18 +171,27 @@ function botStateRoot(b) {
   return resolve(DIR, b.stateDir || b.historyDir || ".bot-history");
 }
 
-// From 3.0 an install without a company record keeps each bot's list under local-record
-// (lib/local-record.js, repeated here because this file imports nothing from the repo).
+// From 3.0 an install without a company record keeps each bot's list in its record folder
+// (recordDir in lib/local-record.js, repeated here because this file imports nothing from the repo).
+function botRecordDir(b) {
+  const set = (b.recordDir || process.env.BOT_RECORD_DIR || "").trim();
+  if (set) return resolve(set.replace(/^~(?=\/|$)/, homedir()));
+  const root = botStateRoot(b), xdg = process.env.XDG_STATE_HOME;
+  return join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".local", "state"), "slashbin-ai-team",
+    `${basename(root) || "root"}-${createHash("sha256").update(root).digest("hex").slice(0, 12)}`);
+}
+
+// `owner` tells apart the lists two bots keep in one folder.
 function schedulesOf(b) {
-  const dir = join(botStateRoot(b), "local-record");
+  const dir = botRecordDir(b);
   const own = `schedules%2F${String(b.name === "(single-bot)" ? "bot" : b.name).replace(/[^A-Za-z0-9._-]/g, "_")}`;
   const kept = existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith(".json") && (n === `${own}.json` || n.startsWith(`${own}%2F`))).sort() : [];
   if (kept.length) {
     const file = kept.length === 1 ? join(dir, kept[0]) : dir;
     try {
-      return { file, jobs: kept.flatMap((n) => JSON.parse(readFileSync(join(dir, n), "utf8")).value?.jobs ?? []) };
+      return { file, owner: own, jobs: kept.flatMap((n) => JSON.parse(readFileSync(join(dir, n), "utf8")).value?.jobs ?? []) };
     } catch (e) {
-      return { file, jobs: [], error: e.message };
+      return { file, owner: own, jobs: [], error: e.message };
     }
   }
   const file = join(botStateRoot(b), "schedules.json");
@@ -221,9 +233,10 @@ if (below("2.0.0")) {
 // human skims past and an agent would act on repeatedly.
 const scheduleGroups = new Map();
 for (const b of bots.length ? bots : [{ name: "(single-bot)", stateDir: null, historyDir: null, sessionTimeoutMs: null }]) {
-  const { file } = schedulesOf(b);
-  if (!scheduleGroups.has(file)) scheduleGroups.set(file, []);
-  scheduleGroups.get(file).push(b);
+  const { file, owner = "" } = schedulesOf(b);
+  const id = `${file}\n${owner}`;
+  if (!scheduleGroups.has(id)) scheduleGroups.set(id, []);
+  scheduleGroups.get(id).push(b);
 }
 
 for (const [, group] of scheduleGroups) {
@@ -268,7 +281,7 @@ for (const [, group] of scheduleGroups) {
     `Back up schedules for ${who} before upgrading`,
     inRepo
       ? `${jobs.length} job(s) live at ${file}, which is INSIDE the git working tree. A \`git clean -x\` or a re-clone destroys them, and a schedule that silently stops firing is a failure nobody notices.`
-      : `${jobs.length} job(s) live at ${file}. The path depends on BOT_STATE_DIR/BOT_HISTORY_DIR, so backing up the wrong directory is a failure that looks like success.`,
+      : `${jobs.length} job(s) live at ${file}. The path depends on BOT_STATE_DIR/BOT_HISTORY_DIR (and BOT_RECORD_DIR from 3.0), so backing up the wrong directory is a failure that looks like success.`,
     `cp -r ${file} ${file}.bak`,
     { file, jobCount: jobs.length, insideGitTree: inRepo },
   );

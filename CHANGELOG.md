@@ -5,7 +5,7 @@
 ## Contents
 
 - [[Unreleased]](#unreleased)
-- [[3.0.0] — 2026-10-19](#300--2026-10-19)
+- [[3.0.0] — 2026-12-29](#300--2026-12-29)
 - [[2.9.0] — 2026-10-14](#290--2026-10-14)
 - [[2.8.0] — 2026-10-09](#280--2026-10-09)
 - [[2.7.0] — 2026-10-08](#270--2026-10-08)
@@ -28,7 +28,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-12-29
+
+Upgrading from 2.8: read [UPGRADING.md](UPGRADING.md#28x--300) first.
+
+### Fixed
+- **A draft a `Stop` hook refused is no longer posted** (`handleStreamEvent`, with `REPLY_FINAL_TEXT_ONLY` on, and in every card answer). The reader got the refused draft and its correction in one message
+- **A chat message refused by a usage limit is answered in plain words** (`refusalReply`, `lib/refusal.js`). The reply was `Error: Claude exited with code 1`, and on a resumed session it added that work had started and to send `/fresh`; both read as a crash. It now says the limit was reached and when it lifts. The session is kept.
+
 ### Added
+- **A `bypass` bot with no confinement says at start that its commands can change its own schedules and checkpoints**, and that `BOT_CONFINE=true` prevents it. It is not refused: 2.8 had the same exposure.
+- **A production grant that failed to record says so on the card** (`lib/grant-answer.js`). When recording the operator's yes fails, one note goes where he wrote it (his yes is not recorded, the error, retried every poll, how to grant by hand), marked so it posts once per comment; the origin card no longer answers it with the held note.
+- **A routine's card can be answered by a command, with no model run** (`PAPERCLIP_ROUTINE_RUNNER`, `lib/routine-runner.js`). A card a routine opened, with no comment on it yet, is handed to the command first: exit 0 and its output is the card's answer, exit 3 and the model is started, anything else is logged and the model is started. Unset, nothing changes. A routine whose card only says "run this job and post the result" cost a full model session each time it fired.
+- **Confinement** (`BOT_CONFINE=true`, `lib/confine.js`): every agent process a bot starts runs inside bubblewrap, seeing only its working directory, its own memory and a home of its own. Holds for the agent's file tools as well as its shell. A host without bubblewrap refuses the bot rather than running it open.
+- **Private channels** (`BOT_PRIVATE_CHANNELS=true`, `lib/private-channels.js`): each channel's buffer, uploads, schedules, sessions and summaries live in its own folder, and a run is given only its channel's. Requires confinement and the bot's records outside `CLAUDE_CWD`. A channel's folder is read-only to its runs except `home/` and `jobs/`; a file a reply hands back is sent only if the run itself could read it; scheduled jobs are matched by id and channel; runs never hold the bot's Discord login or bridge token, and the bridge opens only with `BRIDGE_TOKEN`.
+- Job-history rows name the channel the job ran for.
+- **Channel groups** (`BOT_CHANNEL_GROUPS`, `channelGroups` in `lib/private-channels.js`): with private channels, named channels share one memory scope (`group_<name>`): one buffer, one set of summaries and scheduled jobs, one confined folder. `memoryScope` is now the only place a channel becomes a scope. Summaries are stamped with the scope. Unset, every channel is its own scope, as before.
+
+### Changed
+- **No company record is needed** (`lib/local-record.js`). An install that sets none of the three record settings keeps its schedules, seen channels, checkpoints and board state on its own machine, with the same compare-and-set. They are kept in `BOT_RECORD_DIR` (default `~/.local/state/slashbin-ai-team/<state root name>-<hash>`), never inside a folder an agent run can write: the bot refuses to start there, and a run's edit tools are denied it. An unconfined run with a shell can still write anything the host user can; `BOT_CONFINE=true` is the fence for that. The `schedules.json` an older version kept is imported once at the first start and not read again; a damaged one, or one that is not a list of jobs, is refused, not read as empty. **Upgrading bots that share one state folder:** each bot now has its own list and each imports the shared file, so remove from each bot the jobs that are not its own. Setting only some of the three is refused.
+- **The schedules list lives in the company record's keyed state, not in a local file** (`lib/schedule-store.js`, `lib/schedule-requests.js`, `scripts/import-schedules.mjs`). One key per bot (`schedules/<bot>`), or per channel folder in private mode. The bot is the only writer and saves with compare-and-set: on a version conflict it re-reads and re-applies its change, so nothing is overwritten blindly. A run books or removes a job by leaving a request that the bot applies when the reply ends (a run holds no write credential). Used when `COMPANY_RECORD_BASE_URL`, `COMPANY_RECORD_READ_TOKEN` and `SLASHBIN_STATE_SIGNING_KEY__TEAM_BOT` are all set; without them see "No company record is needed" above. Move an existing file in once with `node scripts/import-schedules.mjs`; it prints `exists` for a key already there. `saveChannelSchedules` is gone.
+- **The summarizer's seen channels and checkpoints live in the company record's keyed state, not in local files** (`lib/keyed-doc.js`, `lib/channel-state.js`). Keys `state/<bot>/seen-channels` and `state/<bot>/checkpoints`, same client, signing key and compare-and-set as the schedules list. The bot and `summarize.js` now share one checkpoint, and a checkpoint only moves forward. When the record cannot be read the summarizer skips that cycle instead of reading it as empty and re-summarizing days that already have summaries. An existing `seen-channels.json` / `.checkpoints.json` is read once to seed the record. `summarize.js` run by hand needs the same record settings and `BOT_STATE_DIR` as the bot.
+
+- **A Paperclip routine's card no longer waits behind a long card.** Board
+  cards are still worked one at a time, and the poll timer no longer waits for
+  that card to end. Cards a routine opened (`originKind` `routine_execution`,
+  read with the board's own filter) are worked in a lane of their own, up to two
+  at once, picked up on the next poll whatever the serial lane is doing. A card
+  is held while a handler has it, so no card is handled twice. A daily
+  routine's 8:00 card was 25 minutes late behind a decomposition card.
+
+### Added
+
+- **An ask only a person can decide reaches them on Discord, and a bare "yes"
+  answers it.** A seat that concludes a decision is only the board operator's
+  makes it with `process.escalate` with its person-ask operation, which opens one card for
+  that person and blocks the seat's card on it. Nothing told him (the policy
+  reports no notification): a card waited "for a yes" for days, 2026-10-21.
+  The poller now notices a held card whose latest hop is that request with the
+  person's card still open, and the bot posts one message to the board's
+  escalation channel (else its prompt channel): the decision, what a yes will
+  do (the seat's recommendation), and a card link. The message is bound to the
+  card in `owner-asks.json` in the state folder, keyed by board and the person's
+  card, so a re-wake or a restart posts nothing twice (a crash between the
+  binding and the post retries the post: at least once, never lost).
+  A human message in that channel that is a Discord reply to a bound ask, or a
+  bare yes or no (yes, y, yep, proceed, go, go ahead, approved, do it, ship it;
+  no, n, hold, don't) while exactly one ask is open there, answers it: the
+  answer is relayed onto the seat's card as its newest ask, the person's card
+  is closed, the seat's card goes back to todo so a run opens, and the bot
+  reacts and replies. A bare yes with several asks open names them and asks
+  which; it never guesses. `stop` is still a stop. `record_answer` is not used:
+  it copies only a comment the board operator wrote on his own card with his
+  own login, which a seat's key cannot produce.
+- **A reply carries the words it replies to.** Any message that is a Discord
+  reply now reaches the model with the replied-to message's text (and, for a
+  bound ask, its card and what a yes does), not only its attachments. A fresh
+  session handed a bare "yes" asked "What are you saying yes to?".
+- **A mirrored task's prompt says its hold is the source's.** A run on a task
+  matching `PAPERCLIP_EXTERNAL_WRITER` is told that only the source system
+  releases its hold: never a comment on the card, and never the hold's
+  condition looking met. It releases the hold in the source when that is its to
+  do, or says what does and ends `PAPERCLIP-OUTCOME: blocked`. A run that read
+  the condition as met answered "the hold is cleared", changed nothing, and
+  recorded no outcome, until the board's own recovery gave up.
+- **A board run reads its card from the prompt.** The task prompt carries a
+  "Card now" block (status, assignee, creator, reviewer, unblock owner and
+  action, blockers, and the run's own heartbeat run ID) read from the card the bridge just fetched; the board key
+  stays withheld, and `process.work_state` reads process state, not card
+  fields. The unchanged-hold note no longer re-quotes an earlier answer that
+  said the run could not read the card; it states the card is blocked.
+- **A plain block on a card another agent created goes to that agent.** The
+  board's blocked-owner re-wake fires at the owner who holds the card; each
+  answer re-blocked it and restarted the clock, so the bot woke itself every
+  window. A plain `blocked` answer (no named wait or person; not escalated,
+  mirrored or in review) now hands the card to the agent that created it in the
+  same write, the bot staying the unblock owner (the board takes no other). A
+  card blocked earlier is handed over on its next wake. A card the bot created
+  itself, or whose creator is no seat, is unchanged. The prompt's card block is
+  read after the bridge's own transitions, not before.
 
 - **A hold that waits on a person ends with that person.** `PAPERCLIP-OUTCOME:
   blocked on <Name>` hands the task to the named board user, still blocked, in
@@ -54,6 +132,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first raised it. A person resolves by commenting and reassigning down; the
   bot is told the card came back with a resolution. `PAPERCLIP-OUTCOME:
   blocked` keeps a card the bot can neither resolve nor escalate.
+- **Only the person asked can answer an ask, wherever it was announced.** The ids
+  come from `PAPERCLIP_ESCALATION_MENTION` (else the single `ALLOWED_USERS`
+  entry) and are fixed on the ask; another allowlisted user's yes or reply
+  changes nothing, and an accepted answer records who gave it, on the ask and in
+  the card comment. That person's bare yes/no, or reply to the announcement, is
+  admitted in the announcement channel even when it is not monitored and the
+  message has no mention. A reply routed to a connected agent now carries the
+  replied-to words and the ask's context, and an announcement that failed is
+  retried every five minutes instead of never.
+
 
 ### Changed
 
@@ -78,6 +166,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An owner ask names the reserved decision it is.** The `process.escalate` router refuses an ask that names no decision reserved for the owner, and the connector sent none, so every ask was refused and fell back to a hand-up. The outcome line is now `PAPERCLIP-OUTCOME: ask <the reserved decision>` and the connector sends it as `reserved`. An `ask` that names none, and a `PAPERCLIP_RESOLVE_OWN` look that ends in a plain block, is handed up at once: the code no longer makes an owner ask of its own. An accepted ask is announced in the wake that made it, on a first answer or ruling too, not on the next poll.
+- **A `return` answer on a requester-accepts board goes to the requester's review (#120).** A seat that ended its answer `PAPERCLIP-OUTCOME: return` on a task it did not create was handed up the chain; it now goes to the task creator's review, the same as a finished answer.
+- **A hold the settle sweep already closed is cleared too (#118).** The lost-run self-clear read the hold from `/recovery-actions` `.active`, which is null once the sweep settles it, though the card stays held. It now reads the card's `executionBlocker` and settles it under the owed run; a cancelled run, whose writes the board refuses, is logged as needing the board and left alone.
 - **A dependency that reopens just before a resume runs keeps the wait.** Every run that resumes or goes on because its dependencies finished (a resumed wait, an escalation's resume, going on from a block on tasks already done, and an interrupted going-on run again) reads each dependency afresh immediately before the model is invoked (`depsGate`). One not done, unknown or unreadable, and nothing runs: the card's status, links and unblock step stay as they were, and the run ends as an unfinished-dependency recheck does. The prompt's "now done" note is made from that same read. The resume's close or hand-off checks the dependencies again, and when one is open it puts the card back to blocked on that dependency instead, so the ask finishes once it is done again.
 - **No routing past a change made while the answer was worked.** Every routing write (blocked, return, transfer, review, a rewrite of what the card waits on, an escalation's hand-on) now compares a fresh read with the card the answer was built on, including after a restart; a changed card gets the answer as a comment only, and a saved answer with no record of its card never routes.
 - **A note or a done close no longer routes from a card it read itself.** Every routing write, a quiet re-wake's note included, is checked against the snapshot the answer was produced from (the wake's own read for a note, the saved card for an answer); a saved card missing its record mark or its run ids routes nothing and the answer is said as a comment only.
@@ -106,8 +197,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An escalation blocked on several tasks resumes only when every one it
   named reads done, including one the board does not have and one that was
   already done when it answered and reopened since, across restarts.
-
-## [3.0.0] — 2026-10-19
 
 ### Changed
 

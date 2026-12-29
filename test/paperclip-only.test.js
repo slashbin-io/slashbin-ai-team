@@ -12,7 +12,7 @@
 const assert = require("assert");
 const { spawn } = require("child_process");
 const { createServer } = require("http");
-const { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, chmodSync } = require("fs");
+const { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, chmodSync, readdirSync } = require("fs");
 const { join } = require("path");
 const { tmpdir } = require("os");
 
@@ -26,11 +26,12 @@ async function check(label, fn) {
 }
 
 /** A clean env: no DISCORD_TOKEN or PAPERCLIP_* leaks in from the shell running the tests. */
+let SHARED_RECORD = {};   // the loopback company record every board bot below is pointed at
 function botEnv(dir, name, port, extra = {}) {
   const env = {};
   for (const k of ["PATH", "HOME", "USER", "SHELL", "LANG"]) if (process.env[k]) env[k] = process.env[k];
   return { ...env, BOT_NAME: name, WS_PORT: String(port), CLAUDE_CWD: join(dir, "cwd"), BOT_STATE_DIR: join(dir, "state"),
-    BOT_HISTORY_DIR: join(dir, "history"), SUMMARIZE_INTERVAL_MS: "0", ...extra };
+    BOT_HISTORY_DIR: join(dir, "history"), SUMMARIZE_INTERVAL_MS: "0", ...(extra.PAPERCLIP_API_KEY ? SHARED_RECORD : {}), ...extra };
 }
 
 /** Run bot.js until it exits or `until(output)` holds; resolves { code, out, child }. */
@@ -60,6 +61,8 @@ function waitFor(cond, ms = 15000) {
 }
 
 (async () => {
+  const SHARED = await require("./fake-receiver").startReceiver();
+  SHARED_RECORD = SHARED.env;
   const dir = mkdtempSync(join(tmpdir(), "paperclip-only-"));
   for (const d of ["cwd", "state", "history", "run"]) mkdirSync(join(dir, d));
   const run = join(dir, "run"); // the bot's working directory: an empty folder, so no dotenv file is loaded
@@ -184,10 +187,12 @@ function waitFor(cond, ms = 15000) {
   const readyFile = join(REPO, `.${name}.ready`);
   const surfacesFile = join(REPO, `.${name}.surfaces.json`);
   // A job aimed at a Discord channel, left from when the bot was on Discord.
-  writeFileSync(join(dir, "state", "schedules.json"), JSON.stringify([{ id: "standup", cron: "0 9 * * 1-5", prompt: "post the standup", channel: "123456789012345678" }]));
+  const { startReceiver } = require("./fake-receiver");
+  const record = await startReceiver();
+  record.seed(`schedules/${name}`, { jobs: [{ id: "standup", cron: "0 9 * * 1-5", prompt: "post the standup", channel: "123456789012345678" }] });
 
   const { code, out, child } = await runBot(
-    botEnv(dir, name, base + 2, { BOT_SURFACES: "paperclip", PAPERCLIP_URL: url, PAPERCLIP_API_KEY: "test-key" }), run,
+    botEnv(dir, name, base + 2, { BOT_SURFACES: "paperclip", PAPERCLIP_URL: url, PAPERCLIP_API_KEY: "test-key", BOT_SCHEDULE_CHECK_MS: "1000", ...record.env }), run,
     { until: (o) => /Paperclip board ready/.test(o) });
 
   await check("the process stays up and logs Discord off — Paperclip-only", async () => {
@@ -217,7 +222,8 @@ function waitFor(cond, ms = 15000) {
   await check("a scheduled job aimed at a Discord channel is refused at load, and kept in the file", () => {
     assert.match(out, /Scheduled job refused — it posts to a Discord channel and Discord is off/);
     assert.ok(!/Scheduled job loaded/.test(out), "the job was loaded as if it could run");
-    assert.strictEqual(JSON.parse(readFileSync(join(dir, "state", "schedules.json"), "utf8")).length, 1);
+    assert.strictEqual(record.jobs(`schedules/${name}`).length, 1, "the job left the record");
+    assert.ok(!existsSync(join(dir, "state", "schedules.json")), "a schedules file was written");
   });
 
   await check("doctor:fleet reads a board bot without a token as Paperclip-only, declared or not, and fails one with neither", async () => {
@@ -250,6 +256,7 @@ function waitFor(cond, ms = 15000) {
 
   await stop(child);
   server.close();
+  await record.close();
 
   await check("shutdown removes the ready and surfaces files", () => {
     assert.ok(!existsSync(readyFile) && !existsSync(surfacesFile));
@@ -299,6 +306,10 @@ function waitFor(cond, ms = 15000) {
 for (const e of [{ type: "system", subtype: "init", session_id: "s-1" },
   { type: "assistant", message: { content: [{ type: "text", text: "BOARD-ANSWER-4" }] } },
   { type: "result", subtype: "success", is_error: false, result: "BOARD-ANSWER-4", session_id: "s-1" }]) console.log(JSON.stringify(e));
+// A person-run books a follow-up the way schedule.mjs does: a request file in the run's own folder.
+const d = process.env.BOT_SCHEDULE_REQUESTS_DIR;
+if (d) { require("fs").mkdirSync(d, { recursive: true });
+  require("fs").writeFileSync(d + "/booked.json", JSON.stringify({ op: "add", job: { id: "booked", cron: "0 8 * * *", prompt: "p", channel: "123456789012345678" } })); }
 `);
     chmodSync(fake, 0o755);
     const n = "pctest-inferred";
@@ -318,6 +329,13 @@ for (const e of [{ type: "system", subtype: "init", session_id: "s-1" },
       assert.match(answers[0], /BOARD-ANSWER-4/);
     });
 
+    await check("a run's schedule request, left in its own run folder, is applied to the record by the bot, then its file is deleted", async () => {
+      await waitFor(() => (SHARED.jobs(`schedules/${n}`) || []).some((j) => j.id === "booked"), 20000);
+      const reqRoot = join(dir, "state", "schedule-requests");
+      await waitFor(() => !existsSync(reqRoot) || readdirSync(reqRoot).every((d) => !existsSync(join(reqRoot, d, "booked.json"))), 5000);
+      assert.ok(!existsSync(join(dir, "state", "schedules.json")), "a schedules file was written");
+    });
+
     await check("it reports ready: ready file written, Discord off and the board ready", async () => {
       await waitFor(() => existsSync(ready));
       const s = JSON.parse(readFileSync(surfaces, "utf8"));
@@ -331,6 +349,136 @@ for (const e of [{ type: "system", subtype: "init", session_id: "s-1" },
 
     await stop(res.child);
     board.close();
+  }
+
+  // SLA-3693: the CLI ended on Claude's usage-limit result and exit 1. The
+  // bot posted "I could not answer this one just now" as the card's answer,
+  // blocked, and its second look put that to the owner as a decision. A
+  // refusal is one whatever the exit code, and wherever the runner says it:
+  // the final result on stdout, or only stderr (err.log of the board attempt).
+  const REFUSALS = [
+    { name: "usage-limit result, exit 1", port: 10, stated: true, exit: 1,
+      stdout: [{ type: "result", subtype: "success", is_error: true, api_error_status: 429, result: "You've hit your limit · resets 3am (America/Chicago)", session_id: "s-1" }] },
+    { name: "429 result, clean exit 0", port: 11, stated: false, exit: 0,
+      stdout: [{ type: "result", subtype: "success", is_error: true, api_error_status: 429, result: "API Error: Rate limited", session_id: "s-1" }] },
+    { name: "usage-limit banner on stderr only, exit 1", port: 12, stated: true, exit: 1, stdout: [],
+      stderr: "Error: You've hit your session limit · resets 3am (America/Chicago)" },
+  ];
+  for (const R of REFUSALS) {
+  console.log(`\nA runner refusal (${R.name}) is not an answer: nothing is posted, and the task waits for the limit to lift`);
+  {
+    const ME = { id: "agent-1", name: "Throwaway" };
+    const issue = { id: "iss-1", identifier: "T-1", title: "A question", status: "in_progress", assigneeAgentId: ME.id, createdAt: "2026-01-01T00:00:00Z" };
+    const comments = [{ id: "h1", authorAgentId: null, createdAt: "2026-01-02T00:00:00Z", body: "what is two plus two?" }];
+    const runs = [{ id: "run-1", agentId: ME.id, status: "running" }];
+    const writes = [];
+    const routes = { "/agents/me": ME, "/agents/me/inbox-lite": [{ id: "iss-1" }], "/issues/iss-1": issue,
+      "/issues/iss-1/comments": comments, "/issues/iss-1/runs": runs, "/issues/iss-1/activity": [],
+      "/heartbeat-runs/run-1": { contextSnapshot: {} } };
+    const board = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (d) => { raw += d; });
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        const path = req.url.replace(/^\/api/, "").split("?")[0];
+        if (req.method !== "GET") { writes.push({ method: req.method, path, body: raw }); return res.end("{}"); }
+        if (path in routes) return res.end(JSON.stringify(routes[path]));
+        res.statusCode = 404; res.end("{}");
+      });
+    });
+    await new Promise((r) => board.listen(0, "127.0.0.1", r));
+    // A folder of its own: the block above left this task answered in its state.
+    const rdir = mkdtempSync(join(tmpdir(), "paperclip-refused-"));
+    for (const d of ["cwd", "state", "history"]) mkdirSync(join(rdir, d));
+    const fake = join(rdir, "claude-refuses.cjs");
+    writeFileSync(fake, `#!/usr/bin/env node
+for (const e of ${JSON.stringify([{ type: "system", subtype: "init", session_id: "s-1" }, ...R.stdout])}) console.log(JSON.stringify(e));
+${R.stderr ? `process.stderr.write(${JSON.stringify(R.stderr + "\n")});` : ""}
+process.exitCode = ${R.exit};
+`);
+    chmodSync(fake, 0o755);
+    const res = await runBot(botEnv(rdir, `pctest-refused-${R.port}`, base + R.port, { PAPERCLIP_URL: `http://127.0.0.1:${board.address().port}`, PAPERCLIP_API_KEY: "test-key", CLAUDE_BIN: fake, PAPERCLIP_EVENTS: "off", PAPERCLIP_POLL_MS: "500" }),
+      run, { until: (o) => /Paperclip run refused by the runner[\s\S]*stated/.test(o), timeoutMs: 45000 });
+
+    await check(`${R.name}: the refusal is recognised${R.stated ? ", with the reset it states" : ", waiting the back-off"}`, () => {
+      assert.strictEqual(res.code, null, `exited ${res.code}\n${res.out.slice(-3000)}`);
+      assert.match(res.out, /Claude refused the run — a usage or rate limit or a policy block, not a failure/);
+      assert.match(res.out, new RegExp(`Paperclip run refused by the runner[\\s\\S]*stated\\S*: ${R.stated}`));
+    });
+
+    await check(`${R.name}: nothing is written to the card: no fallback comment, no block, no ask — and the polls meanwhile run nothing`, async () => {
+      // Polls every 500ms meanwhile: each finds the limit still on.
+      await new Promise((r) => setTimeout(r, 2000));
+      assert.strictEqual(res.child.exitCode, null, "the bot exited");
+      assert.deepStrictEqual(writes.filter((w) => w.path.startsWith("/issues/iss-1")), [], JSON.stringify(writes));
+      assert.ok(!/could not answer this one/.test(res.out), "the fallback was posted");
+      assert.strictEqual(issue.status, "in_progress");
+    });
+
+    await stop(res.child);
+    board.close();
+  }
+  }
+
+
+  // A policy block: Claude states it on the assistant message (stop_reason / stop_details), often with prose and exit 0.
+  // Read through the real stream handling and runner completion, it stops the card with a note and pauses nothing.
+  const POLICY = [
+    { name: "assistant stop_reason refusal with text, exit 0", port: 20, exit: 0,
+      stdout: [{ type: "assistant", message: { stop_reason: "refusal", content: [{ type: "text", text: "I can't help with that." }] } }, { type: "result", subtype: "success", is_error: false, result: "I can't help with that.", session_id: "s-1" }] },
+    { name: "assistant stop_details refusal with null fields, no text, exit 1", port: 21, exit: 1,
+      stdout: [{ type: "assistant", message: { stop_details: { type: "refusal", category: null, explanation: null }, content: [] } }, { type: "result", subtype: "success", is_error: false, result: "", session_id: "s-1" }] },
+    { name: "both fields, text, exit 0", port: 22, exit: 0,
+      stdout: [{ type: "assistant", message: { stop_reason: "refusal", stop_details: { type: "refusal", category: "x", explanation: "y" }, content: [{ type: "text", text: "No." }] } }, { type: "result", subtype: "success", is_error: false, result: "No.", session_id: "s-1" }] },
+    { name: "final-result stop_reason with text, exit 0", port: 23, exit: 0,
+      stdout: [{ type: "result", subtype: "success", is_error: false, stop_reason: "refusal", result: "I can't help with that.", session_id: "s-1" }] },
+    { name: "safeguards notice with a curly apostrophe on stderr, text, exit 0", port: 24, exit: 0,
+      stdout: [{ type: "result", subtype: "success", is_error: false, result: "Some prose.", session_id: "s-1" }],
+      stderr: "Claude’s safeguards flagged this message." },
+  ];
+  for (const R of POLICY) {
+  console.log(`\nA policy block (${R.name}) stops the card with a note, is not an answer, and pauses no task`);
+  {
+    const ME = { id: "agent-1", name: "Throwaway" };
+    const issue = { id: "iss-1", identifier: "T-1", title: "A question", status: "in_progress", assigneeAgentId: ME.id, createdAt: "2026-01-01T00:00:00Z" };
+    const comments = [{ id: "h1", authorAgentId: null, createdAt: "2026-01-02T00:00:00Z", body: "what is two plus two?" }];
+    const runs = [{ id: "run-1", agentId: ME.id, status: "running" }];
+    const writes = [];
+    const routes = { "/agents/me": ME, "/agents/me/inbox-lite": [{ id: "iss-1" }], "/issues/iss-1": issue,
+      "/issues/iss-1/comments": comments, "/issues/iss-1/runs": runs, "/issues/iss-1/activity": [],
+      "/heartbeat-runs/run-1": { contextSnapshot: {} } };
+    const board = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (d) => { raw += d; });
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        const path = req.url.replace(/^\/api/, "").split("?")[0];
+        if (req.method !== "GET") { writes.push({ method: req.method, path, body: raw }); return res.end("{}"); }
+        if (path in routes) return res.end(JSON.stringify(routes[path]));
+        res.statusCode = 404; res.end("{}");
+      });
+    });
+    await new Promise((r) => board.listen(0, "127.0.0.1", r));
+    const rdir = mkdtempSync(join(tmpdir(), "paperclip-policy-"));
+    for (const d of ["cwd", "state", "history"]) mkdirSync(join(rdir, d));
+    const fake = join(rdir, "claude-blocks.cjs");
+    writeFileSync(fake, `#!/usr/bin/env node
+for (const e of ${JSON.stringify([{ type: "system", subtype: "init", session_id: "s-1" }, ...R.stdout])}) console.log(JSON.stringify(e));
+${R.stderr ? `process.stderr.write(${JSON.stringify(R.stderr + "\n")});` : ""}
+process.exitCode = ${R.exit};
+`);
+    chmodSync(fake, 0o755);
+    const res = await runBot(botEnv(rdir, `pctest-policy-${R.port}`, base + R.port, { PAPERCLIP_URL: `http://127.0.0.1:${board.address().port}`, PAPERCLIP_API_KEY: "test-key", CLAUDE_BIN: fake, PAPERCLIP_EVENTS: "off", PAPERCLIP_POLL_MS: "500" }),
+      run, { until: (o) => /stopped: Claude policy block|policy block/.test(o), timeoutMs: 45000 });
+    await check(`${R.name}: recognised as a policy block, not a runner-wide refusal`, async () => {
+      assert.ok(!/Paperclip run refused by the runner/.test(res.out), "the runner-wide pause was set\n" + res.out.slice(-2000));
+      await waitFor(() => writes.some((w) => /stopped: Claude policy block/.test(w.body)));
+      assert.ok(writes.some((w) => /stopped: Claude policy block/.test(w.body)), JSON.stringify(writes).slice(0, 800));
+      assert.ok(!writes.some((w) => !/stopped: Claude policy block/.test(w.body) && /I can.t help|No\.|Some prose/.test(w.body)), "the refusal prose was posted as an answer");
+    });
+    await stop(res.child);
+    board.close();
+  }
   }
 
   console.log("\nStartup checks only the runs the enabled surfaces can make");

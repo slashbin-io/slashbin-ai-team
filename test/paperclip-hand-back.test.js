@@ -8,7 +8,7 @@ const assert = require("assert");
 const { mkdtempSync } = require("fs");
 const { join } = require("path");
 const { tmpdir } = require("os");
-const { createPaperclipPoller, buildTaskPrompt, outcomeOf, OUTCOME_MARK, UNBLOCK_ACTION } = require("../lib/paperclip");
+const { createPaperclipPoller, buildTaskPrompt, outcomeOf, OUTCOME_MARK, UNBLOCK_ACTION, failureClass, isFailurePost, FALLBACK_REPLY } = require("../lib/paperclip");
 
 let pass = 0, fail = 0;
 async function check(label, fn) {
@@ -63,7 +63,7 @@ function board({ createdBy = { createdByAgentId: "agent-po" }, handedBy = null, 
     if (m[2] === "/runs") return ok(runs);
     return { ok: false, status: 404, text: async () => "" };
   };
-  return { card, writes, comments, fetch };
+  return { card, writes, comments, runs, fetch };
 }
 const seat = (b, answer) => createPaperclipPoller({ url: "https://board.example.com", apiKey: "k",
   stateFile: join(mkdtempSync(join(tmpdir(), "pc-")), "s.json"), log: silent, fetch: b.fetch, answer, externalWriter: /^source: \S+#\d+$/ });
@@ -71,7 +71,7 @@ const RETURNED = `Only the Product Owner can change its own routine.\n1. Fix the
 
 (async () => {
   await check("`return` is a blocked outcome that asks for a hand-back", async () => {
-    assert.deepStrictEqual(outcomeOf(`Fix the path.\n${OUTCOME_MARK} return`), { comment: "Fix the path.", status: "blocked", waitsOn: [], escalate: false, giveBack: true, followUp: false, person: null });
+    assert.deepStrictEqual(outcomeOf(`Fix the path.\n${OUTCOME_MARK} return`), { comment: "Fix the path.", status: "blocked", waitsOn: [], escalate: false, giveBack: true, followUp: false, person: null, until: null, ask: false, reserved: null });
     assert.strictEqual(outcomeOf(`x\n${OUTCOME_MARK} blocked`).giveBack, false);
   });
 
@@ -113,12 +113,86 @@ const RETURNED = `Only the Product Owner can change its own routine.\n1. Fix the
     assert.match(b.writes.at(-1).body.comment, /could not hand this task back to Product Owner: the board refused it \(403\)/);
   });
 
-  await check("a plain `blocked` answer still keeps the task with the bot", async () => {
-    const b = board();
+  // A plain block on a card another agent created goes to that agent (CHANGELOG
+  // Unreleased); one the bot created itself has no one else to wait with.
+  await check("a plain `blocked` answer on a task the bot created keeps it with the bot", async () => {
+    const b = board({ createdBy: { createdByAgentId: "agent-em" } });
     await seat(b, async () => `No access.\n${OUTCOME_MARK} blocked`).tick();
     assert.strictEqual(b.card.assigneeAgentId, "agent-em");
     assert.strictEqual(b.card.status, "blocked");
     assert.ok(b.writes.every((w) => !("assigneeAgentId" in w.body)));
+  });
+
+  await check("a plain `blocked` answer on a task another agent created goes to that agent, still blocked", async () => {
+    const b = board();
+    await seat(b, async () => `No access.\n${OUTCOME_MARK} blocked`).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-po", JSON.stringify(b.writes));
+    assert.strictEqual(b.card.status, "blocked");
+  });
+
+  // A wait on an event already moving is the bot's own wait: handing it to the
+  // creator, who has nothing to do, only bounces the card straight back.
+  await check("a `blocked until` answer on a task another agent created stays with the bot, blocked", async () => {
+    const b = board();
+    await seat(b, async () => `Filed; the builder picks it up next.\n${OUTCOME_MARK} blocked until the builder picks up the child issue`).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-em", JSON.stringify(b.writes));
+    assert.strictEqual(b.card.status, "blocked");
+    assert.ok(b.writes.every((w) => !("assigneeAgentId" in w.body)), JSON.stringify(b.writes));
+  });
+
+  // A run that fails is a runtime failure, not an answer: the card keeps its owner.
+  const boom = async () => { const e = new Error("secret path /srv/keys/x token=abc123"); e.code = "ECONNRESET"; throw e; };
+  const posted = (b) => b.comments.filter((c) => c.authorAgentId === "agent-em");
+
+  await check("a failed run on a card a person created is not handed to them: it stays with the seat, class and marker on the card, no raw message", async () => {
+    const b = board({ createdBy: { createdByUserId: "user-avery" } });
+    await seat(b, boom).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-em", JSON.stringify(b.writes));
+    assert.strictEqual(b.card.assigneeUserId, null);
+    assert.ok(b.writes.every((w) => !("assigneeUserId" in w.body) && !("assigneeAgentId" in w.body)), JSON.stringify(b.writes));
+    const body = posted(b).at(-1).body;
+    assert.ok(body.startsWith(FALLBACK_REPLY));
+    assert.match(body, /error class: transport/);
+    assert.match(body, /<!-- run-failure: transport -->/);
+    assert.match(body, /EM resolves it/);
+    assert.match(body, /Nothing is needed from you/);
+    assert.doesNotMatch(body, /secret path|abc123|\/srv\/keys|Error:/);
+  });
+
+  await check("a failed run on a card another agent created is not handed back either (agent-creator path)", async () => {
+    const b = board({ createdBy: { createdByAgentId: "agent-po" } });
+    await seat(b, boom).tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-em", JSON.stringify(b.writes));
+    assert.ok(b.writes.every((w) => !("assigneeAgentId" in w.body)), JSON.stringify(b.writes));
+    assert.match(posted(b).at(-1).body, /<!-- run-failure: transport -->/);
+  });
+
+  await check("a run that returns nothing is a failure too: stays with the seat, unknown class", async () => {
+    const b = board({ createdBy: { createdByAgentId: "agent-po" } });
+    await seat(b, async () => "").tick();
+    assert.strictEqual(b.card.assigneeAgentId, "agent-em", JSON.stringify(b.writes));
+    assert.match(posted(b).at(-1).body, /<!-- run-failure: unknown -->/);
+  });
+
+  await check("failureClass names a safe class from type and code, never the message; isFailurePost knows the fallback", async () => {
+    assert.strictEqual(failureClass(Object.assign(new Error("x"), { code: "ETIMEDOUT" })), "timeout");
+    assert.strictEqual(failureClass(Object.assign(new Error("x"), { code: "ECONNREFUSED" })), "transport");
+    assert.strictEqual(failureClass(new Error("anything at all")), "unknown");
+    assert.strictEqual(failureClass(null), "unknown");
+    assert.ok(isFailurePost(`${FALLBACK_REPLY}\n\nmore`));
+    assert.ok(!isFailurePost("A real answer."));
+  });
+
+  await check("a failed run is tried again on the next wake, not read as already answered", async () => {
+    const b = board({ createdBy: { createdByAgentId: "agent-em" } });
+    let calls = 0;
+    const p = seat(b, async () => { calls++; if (calls === 1) throw new Error("boom"); return `Done.\n${OUTCOME_MARK} blocked`; });
+    await p.tick();
+    assert.strictEqual(calls, 1);
+    b.comments.push({ id: "cx", authorAgentId: null, authorUserId: "user-avery", createdAt: new Date(Date.now() + 5).toISOString(), body: "Any news?" });
+    b.runs.push({ id: "r2", agentId: "agent-em", status: "running" });
+    await p.tick();
+    assert.ok(calls >= 2, `the run was not attempted again (calls=${calls})`);
   });
 
   await check("a normal task's prompt offers `return`; one that may not hand back does not", async () => {

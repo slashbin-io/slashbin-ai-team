@@ -24,7 +24,10 @@ You can run it entirely from Paperclip, with Discord off.
 You need a running Paperclip board, an agent seat on that board, and that agent's
 own API key. You also need the [harness and an authenticated runtime](INSTALL.md#1-prerequisites).
 
-The agent's command on the board must keep its run open until a comment lands.
+The agent's command on the board must keep its run open until a comment lands,
+or, on a wake Paperclip does not hold to a comment, until the connector's
+comment-less close carrying `requestDepth` lands under the run (a re-wake with
+nothing new; see [board execution](paperclip-board-execution.md#outcomes)).
 The connector posts under that run; a task whose run has already ended cannot
 accept the answer under it. See [run ownership troubleshooting](paperclip-board-execution.md#symptom--fix).
 
@@ -133,13 +136,17 @@ what remains; the marker is removed from the visible reply.
 | `PAPERCLIP-OUTCOME: return` | The task is handed back to whoever gave it, blocked, with the remaining step explained |
 | `PAPERCLIP-OUTCOME: blocked on ACME-12, ACME-13` | The task records its dependencies and the agent resumes when they finish |
 | `PAPERCLIP-OUTCOME: blocked on Avery` | The task waits with that board user as its assignee; the agent remains the unblock owner |
+| `PAPERCLIP-OUTCOME: blocked until the build passes` | The task stays blocked on an event already moving elsewhere. With `PAPERCLIP_RESOLVE_OWN=on`, a look that ends this way is never turned into an owner ask or a hand-up |
+| `PAPERCLIP-OUTCOME: ask <the reserved decision>` | The task stays blocked and the reply is put to the board owner as a yes or no question, sent with the decision the line names (`reserved`), spelled as the router's `process.escalation_policy` lists it. An `ask` that names none is handed up instead: the router refuses it. The ask goes through the connector's own `process.escalate` client (needs `PAPERCLIP_ESCALATE_URL`; without an owner-ask channel it is handed up instead). A board run holds no agent key, so it asks this way rather than calling `process.escalate` itself |
 
 The requester for a return comes from the board's assignment record, falling back
 to the creator. A person named in a wait must exist on the board. If the target
 cannot be resolved or a handoff is refused, the task stays blocked with the agent
 and the comment explains why.
 
-A run that fails without an answer gets a fallback reply and a blocked outcome.
+A run that fails without an answer gets a fallback reply and a blocked outcome. When a newer
+attempt's answer goes out in the same post, the older unanswered attempt reads "An earlier run on
+this card stopped before it answered" instead, since that answer is the follow-up.
 Board attempts run in a durable worker: a harness restart follows a surviving
 attempt instead of starting the work again. An attempt whose worker died is
 reported blocked. Legacy interrupted attempts have a separate

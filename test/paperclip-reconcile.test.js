@@ -7,7 +7,7 @@ const assert = require("assert");
 const { mkdtempSync, readFileSync } = require("fs");
 const { join } = require("path");
 const { tmpdir } = require("os");
-const { createPaperclipPoller, writerOf, decisionKind, lastDecision, personSince, markAt, handedWith, statusSetter, reconcilable, handedBack, movable, wakeStep, ESCALATION_KEPT, CARD_CHANGED, NEWER_ASK, outcomeOf, OUTCOME_MARK, TRANSPORT_NOTE, INTERRUPTED_NOTE, HANDED_AWAY, FALLBACK_REPLY, HELD_NOTE, PERSON_STANDS, decidedStatus, ESCALATION_LABELS, parseEscalateTo, paperclipBoards, UNBLOCK_ACTION, revisitNote, revisitAnswer, unchangedNote, isNote, parseIntake, parseRewake, intakeStatus, DEFAULT_INTAKE, CARD_STATUSES } = require("../lib/paperclip");
+const { createPaperclipPoller, writerOf, decisionKind, lastDecision, personSince, markAt, handedWith, statusSetter, reconcilable, handedBack, movable, wakeStep, ESCALATION_KEPT, CARD_CHANGED, NEWER_ASK, outcomeOf, OUTCOME_MARK, TRANSPORT_NOTE, INTERRUPTED_NOTE, HANDED_AWAY, FALLBACK_REPLY, HELD_NOTE, PERSON_STANDS, decidedStatus, ESCALATION_LABELS, parseEscalateTo, paperclipBoards, UNBLOCK_ACTION, revisitNote, revisitAnswer, unchangedNote, isNote, parseIntake, parseRewake, intakeStatus, DEFAULT_INTAKE, CARD_STATUSES, QUIET_MARK, quietWake } = require("../lib/paperclip");
 // How a re-wake on an ask answered as waiting opens its prompt (revisitNote, SLA-1775).
 const REVISIT_LEAD = revisitNote().slice(0, 24);
 // 2.x looked again on every re-wake and forced the escalation after the third; these tests keep that setup.
@@ -72,7 +72,7 @@ function board(tasks) {
     }
     const rec = path.match(/^\/issues\/([^/]+)\/recovery-actions\/resolve$/);
     if (rec && init.method === "POST") {
-      // The evidence path (EM#609): the settled action, a verified outcome, the card back to todo.
+      // The evidence path: the settled action, a verified outcome, the card back to todo.
       const body = JSON.parse(init.body), runId = init.headers["x-paperclip-run-id"];
       const hold = state.holds?.get(rec[1]);
       if (!hold || body.actionId !== hold || body.outcome !== "restored" || body.sourceIssueStatus !== "todo" || !body.executionReconciliation) return { ok: false, status: 404, text: async () => JSON.stringify({ error: "Active recovery action not found" }) };
@@ -127,6 +127,9 @@ function board(tasks) {
       // Whatever lands between the bot's last read and this write.
       if (state.beforeWrite && body.status) { const f = state.beforeWrite; delete state.beforeWrite; f(i); }
       if (body.comment && actorRun) actorRun.status = "succeeded";
+      // ... or once the bot's comment-less close under it carries the quiet
+      // mark, on a wake Paperclip does not hold to a comment (SLA-2088).
+      else if (actorRun && QUIET_MARK in body && quietWake({ reason: state.wakes?.[actorRun.id]?.wakeReason })) actorRun.status = "succeeded";
       writes.push({ id: i.id, body, runId: init.headers["x-paperclip-run-id"] });
       const was = { blockedByIssueIds: i.blockedByIssueIds ?? [], unblockDescriptor: i.unblockDescriptor ?? null };
       const recorded = activity.get(i.id).length;
@@ -470,7 +473,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     await new Promise((r) => setTimeout(r, 20));
     b.recover("t-1", "r1");
     await poller(b, async () => assert.fail("ran again without resumeInterrupted"), { stateFile }).tick();
-    assert.ok(b.writes.some((x) => x.body.comment === FALLBACK_REPLY && x.body.status === "blocked"));
+    assert.ok(b.writes.some((x) => x.body.comment?.startsWith(FALLBACK_REPLY) && x.body.status === "blocked"));
   });
 
   await check("case 5, a person cancels the task mid-answer and Paperclip cancels its run: no retry under it; the answer waits for the task's next run", async () => {
@@ -706,9 +709,9 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
   // note(), which finds the card blocked and restates blocked with its comment.
   // Released from a session hold (onSession), the move is followed by the
   // session's summary, another commented restatement, then the deferred note.
-  // All carry a board user's key — one Ray's own writes may share — and, since
+  // All carry a board user's key — one a person's own writes may share — and, since
   // 2026-10-18, Paperclip's credit to the Foreman's own agent (credited); a
-  // write on that key without the credit is Ray's, or the Foreman's from before.
+  // write on that key without the credit is a person's, or the Foreman's from before.
   const SYNC = { actorType: "user", actorId: "user-sync" };
   const FOREMAN_AGENT = { type: "agent", id: "agent-foreman" };
   // What `f` writes under the sync's key, credited to the Foreman's agent.
@@ -762,8 +765,8 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
 
   await check("the Foreman's hand-off — its move, then the note restating blocked — is worked once; a later status, holder or waits change stands, whoever's key made it", async () => {
     const mirror = /^source: \S+#\d+$/;
-    // Ray on the sync's key: the same actor, no credit.
-    const RAY = SYNC;
+    // A person on the sync's key: the same actor, no credit.
+    const ON_SYNC = SYNC;
     const bareOn = (b, actor) => b.record("t-1", actor, { status: "blocked", changes: { statusVersion: { from: 3, to: 4 } } });
     const reholdOn = (b, actor) => b.rehold("t-1", actor, ["t-2"], { owner: { userId: actor.actorId }, action: "Wait on T-2." });
     const rows = [
@@ -782,16 +785,16 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
       { name: "a person blocks it between the move and the note", works: false, opts: { between: (b) => b.reassert("t-1", PERSON) } },
       { name: "a person holds it before the hand-off, which then hands it on", works: true,
         before: (b) => { b.setStatus("t-1", "blocked", PERSON); b.issues.get("t-1").status = "in_progress"; } },
-      // Ray on the hand-off's own key (round 4): told apart by the credit, not the text.
-      { name: "Ray on the sync's key reasserts the block, naming what unblocks it", works: false, after: (b) => b.reassert("t-1", RAY) },
-      { name: "Ray on the sync's key re-blocks it on a linked task after the note", works: false, after: (b) => reholdOn(b, RAY) },
-      { name: "Ray on the sync's key reasserts the block between the move and the note", works: false, opts: { between: (b) => b.reassert("t-1", RAY) } },
-      { name: "Ray on the sync's key restates blocked after it, changing nothing else", works: true, after: (b) => bareOn(b, RAY) },
-      { name: "Ray on the sync's key restates blocked with a comment of his own, after the note", works: true,
-        after: (b) => restate(b, RAY, "Holding this until Monday.") },
-      { name: "Ray on the sync's key restates blocked between the move and the note", works: true,
-        opts: { between: (b) => b.record("t-1", RAY, { status: "blocked", changes: { statusVersion: { from: 2, to: 3 } } }) } },
-      { name: "Ray on the sync's key repeats the note's text, after the note", works: true, after: (b) => restate(b, RAY, SYNC_NOTE) },
+      // A person on the hand-off's own key (round 4): told apart by the credit, not the text.
+      { name: "A person on the sync's key reasserts the block, naming what unblocks it", works: false, after: (b) => b.reassert("t-1", ON_SYNC) },
+      { name: "A person on the sync's key re-blocks it on a linked task after the note", works: false, after: (b) => reholdOn(b, ON_SYNC) },
+      { name: "A person on the sync's key reasserts the block between the move and the note", works: false, opts: { between: (b) => b.reassert("t-1", ON_SYNC) } },
+      { name: "A person on the sync's key restates blocked after it, changing nothing else", works: true, after: (b) => bareOn(b, ON_SYNC) },
+      { name: "A person on the sync's key restates blocked with a comment of his own, after the note", works: true,
+        after: (b) => restate(b, ON_SYNC, "Holding this until Monday.") },
+      { name: "A person on the sync's key restates blocked between the move and the note", works: true,
+        opts: { between: (b) => b.record("t-1", ON_SYNC, { status: "blocked", changes: { statusVersion: { from: 2, to: 3 } } }) } },
+      { name: "A person on the sync's key repeats the note's text, after the note", works: true, after: (b) => restate(b, ON_SYNC, SYNC_NOTE) },
     ];
     for (const label of [false, true]) for (const row of rows) {
       const name = `${row.name}${label ? ", labelled an escalation" : ""}`;
@@ -863,7 +866,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     let ran = 0;
     await poller(b, async () => { ran++; return "Answered early."; }, { stateFile }).tick();
     assert.strictEqual(ran, 0, "ran the newer ask under the failed run");
-    const owed = b.writes.filter((x) => x.body.comment === FALLBACK_REPLY);
+    const owed = b.writes.filter((x) => x.body.comment?.startsWith(FALLBACK_REPLY));
     assert.strictEqual(owed.length, 1, "the owed attempt was not posted");
     assert.ok(owed.every((x) => x.runId === "r1" && !x.body.status), JSON.stringify(owed));
     assert.strictEqual(b.issues.get("t-1").status, "blocked", "the card moved for an older ask");
@@ -1084,7 +1087,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
         check: (b) => assert.ok(b.writes.some((x) => x.body.comment?.includes("Finished.") && x.body.comment.includes("T-2 is not done any more") && x.body.status !== "done")) },
       { name: "interrupted, then a linked wait finishes: the fallback, never a rerun", start: { blockedByIssueIds: ["t-2"] }, replies: [],
         steps: [["die", "r1"], ["done", "t-2"], ["retry"]], ran: 0, status: "blocked",
-        check: (b) => assert.ok(b.writes.some((x) => x.body.comment === FALLBACK_REPLY)) },
+        check: (b) => assert.ok(b.writes.some((x) => x.body.comment?.startsWith(FALLBACK_REPLY))) },
       { name: "interrupted, then a linked wait finishes: run once more when allowed", start: { blockedByIssueIds: ["t-2"] }, opts: { resumeInterrupted: true },
         replies: ["sent"], steps: [["die", "r1"], ["done", "t-2"], ["retry"]], ran: 1, status: "done",
         check: (b, prompts) => assert.ok(prompts[0].includes(INTERRUPTED_NOTE)) },
@@ -1191,11 +1194,11 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
         replies: [blockedOn("T-2"), () => new Promise(() => {})], steps: [["done", "t-2"], ["hang", "r1"], ["retry"]], ran: 2, status: "blocked",
         check: (b) => {
           const posted = b.writes.at(-1).body.comment;
-          assert.ok(posted.startsWith("Need T-2.\n\nResuming: T-2") && posted.endsWith(FALLBACK_REPLY), posted);
+          assert.ok(posted.startsWith("Need T-2.\n\nResuming: T-2") && posted.includes(FALLBACK_REPLY), posted);
         } },
       { name: "going on at once interrupted twice: run once more, then the fallback", opts: { resumeInterrupted: true },
         replies: [blockedOn("T-2"), () => new Promise(() => {})], steps: [["done", "t-2"], ["hang", "r1"], ["die", "r2"], ["retry"]], ran: 2, status: "blocked",
-        check: (b) => assert.ok(b.writes.at(-1).body.comment.endsWith(FALLBACK_REPLY)) },
+        check: (b) => assert.ok(b.writes.at(-1).body.comment.includes(FALLBACK_REPLY)) },
       { name: "a person moves the card on mid-answer, then unchanged wakes acknowledge it: their status stands, across restarts",
         replies: [(b) => { b.setStatus("t-1", "in_review", PERSON); return "Did it."; }], steps: [["wake", "r1"], ["wake", "r2"], ["wake", "r3"]], ran: 1, status: "in_review",
         check: (b) => assert.ok(!b.writes.some((x) => x.body.status === "done")) },
@@ -1542,7 +1545,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.deepStrictEqual(paperclipBoards({ PAPERCLIP_URL: "https://one.example.com", PAPERCLIP_API_KEY: "k", PAPERCLIP_ESCALATION_LABELS: "" }).boards[0].escalation.labels, []);
   });
 
-  // EM#626: a board attempt runs in a worker that outlives the bot (lib/attempts.js).
+  // A board attempt runs in a worker that outlives the bot (lib/attempts.js).
   const fakeAttempts = (phases = {}) => {
     const stopped = [];
     return { stopped, phases,
@@ -1552,7 +1555,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
       stop: (id) => { if (phases[id]?.phase !== "running") return false; stopped.push(id); phases[id] = { phase: "finished", exit: { code: null, cause: "stopped" } }; return true; } };
   };
 
-  await check("EM#626: a restart follows the attempt under way — never run again, never told it was interrupted — and its answer carries the attempt's mark", async () => {
+  await check("a restart follows the attempt under way — never run again, never told it was interrupted — and its answer carries the attempt's mark", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const seen = [];
@@ -1574,7 +1577,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     await poller(b, async () => assert.fail("ran again"), { stateFile, attempts: fakeAttempts() }).tick();
   });
 
-  await check("EM#626: a worker that died after it started is answered blocked from its record — never run again", async () => {
+  await check("a worker that died after it started is answered blocked from its record — never run again", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const seen = [];
@@ -1589,7 +1592,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.ok(!posted.body.comment.includes("PAPERCLIP-OUTCOME"), "the outcome line is read, not shown");
   });
 
-  await check("EM#626: a worker whose task a person cancelled while the bot was away is stopped", async () => {
+  await check("a worker whose task a person cancelled while the bot was away is stopped", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const seen = [];
@@ -1602,7 +1605,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.deepStrictEqual(att.stopped, [id]);
   });
 
-  await check("EM#626: the model's own hand-off is not a reason to stop its worker; a person's is", async () => {
+  await check("the model's own hand-off is not a reason to stop its worker; a person's is", async () => {
     for (const [actor, stops] of [[{ actorType: "agent", actorId: ME.id }, false], [PERSON, true]]) {
       const b = board([task("t-1", { runs: run("r1") })]);
       const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
@@ -1623,7 +1626,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     }
   });
 
-  await check("EM#626: a run lost while the bot was away is reconciled from the attempt's record only once its worker stopped, then the bot wakes itself", async () => {
+  await check("a run lost while the bot was away is reconciled from the attempt's record only once its worker stopped, then the bot wakes itself", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const seen = [];
@@ -1635,7 +1638,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     const resolves = [];
     const realFetch = b.fetch;
     const fetch = async (url, init) => {
-      if (url.endsWith("/issues/t-1/recovery-actions")) return { ok: true, text: async () => JSON.stringify({ active: { id: "ra-1", cause: "legacy_execution_requires_reconciliation", evidence: { runId: "r1" } } }) };
+      if (url.endsWith("/issues/t-1")) return { ok: true, text: async () => JSON.stringify({ ...JSON.parse(await (await realFetch(url, init)).text()), executionBlocker: resolves.length ? null : { recoveryActionId: "ra-1", runId: "r1", cause: "legacy_execution_requires_reconciliation" } }) };
       if (url.endsWith("/issues/t-1/recovery-actions/resolve")) { resolves.push({ body: JSON.parse(init.body), run: init.headers["x-paperclip-run-id"] }); return { ok: true, text: async () => "{}" }; }
       return realFetch(url, init);
     };
@@ -1664,7 +1667,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.ok(b.writes.some((x) => x.runId === "w1" && x.body.comment?.startsWith("sent")));
   });
 
-  await check("EM#626: a person's hold mid-run stops the worker; the model's own block, a recovery block, do not", async () => {
+  await check("a person's hold mid-run stops the worker; the model's own block, a recovery block, do not", async () => {
     for (const [actor, stops] of [[PERSON, true], [{ actorType: "agent", actorId: ME.id }, false], [{ actorType: "system" }, false]]) {
       const b = board([task("t-1", { runs: run("r1") })]);
       const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
@@ -1680,7 +1683,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     }
   });
 
-  await check("EM#626: a board restart's recovery block on a card a person set up does not stop the worker", async () => {
+  await check("a board restart's recovery block on a card a person set up does not stop the worker", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     // A person made the card ready: the newest status write before the restart is theirs.
     b.setStatus("t-1", "todo", PERSON);
@@ -1696,7 +1699,50 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.deepStrictEqual(att.stopped, [], "the board's own block is no one's hold");
   });
 
-  await check("EM#626: the board loses a durable attempt's run mid-work — nothing said under it, its settlement is reconciled once the worker stops, the answer goes out once under the new run", async () => {
+  // The hold as the card carries it once the settle sweep has closed it: no active recovery action, replay still blocked (SLA-1482).
+  for (const [status, settles] of [["failed", true], ["cancelled", false]]) {
+    await check(`SLA-1482: a settled, replay-blocked hold whose owed run ${status} ${settles ? "is resolved under that run and the seat woken" : "is left to the board"}`, async () => {
+      const b = board([task("t-1", { runs: run("r1") })]);
+      const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
+      const seen = [];
+      poller(b, (p, i, o) => { seen.push(o); return new Promise(() => {}); }, { stateFile, watchMs: 1e6, attempts: fakeAttempts() }).tick();
+      await new Promise((r) => setTimeout(r, 20));
+      const id = seen[0].attemptId;
+      b.runs.set("t-1", [{ id: "r1", agentId: ME.id, status }]);
+      b.issues.get("t-1").status = "blocked";
+      const resolves = [];
+      const realFetch = b.fetch;
+      const fetch = async (url, init) => {
+        if (url.endsWith("/issues/t-1/recovery-actions")) return { ok: true, text: async () => JSON.stringify({ active: null }) };
+        if (url.endsWith("/issues/t-1")) return { ok: true, text: async () => JSON.stringify({ ...JSON.parse(await (await realFetch(url, init)).text()), executionBlocker: { recoveryActionId: "ra-1", runId: "r1", cause: "legacy_execution_requires_reconciliation" } }) };
+        if (url.endsWith("/issues/t-1/recovery-actions/resolve")) { resolves.push({ body: JSON.parse(init.body), run: init.headers["x-paperclip-run-id"] }); return { ok: true, text: async () => "{}" }; }
+        return realFetch(url, init);
+      };
+      const att = fakeAttempts({ [id]: { phase: "finished", exit: { code: 0, cause: null, at: "2026-10-19T02:00:00Z" } } });
+      const warned = [];
+      const log = { ...silent, warn: (o, m) => warned.push(m), child() { return log; } };
+      const p = poller({ ...b, fetch }, async () => assert.fail("ran"), { stateFile, attempts: att, log });
+      await p.tick();
+      if (!settles) {
+        assert.strictEqual(resolves.length, 0, "a cancelled run's writes are refused: nothing sent");
+        assert.strictEqual(b.wakes.length, 0);
+        // slashbin-ai-team#128: the hold was re-read and warned every poll, forever.
+        await p.tick();
+        await p.tick();
+        assert.strictEqual(warned.filter((m) => m.includes("lost this run to a cancel")).length, 1, "said once, not every poll");
+        assert.strictEqual(resolves.length, 0);
+        return;
+      }
+      assert.strictEqual(resolves.length, 1);
+      assert.strictEqual(resolves[0].run, "r1");
+      assert.strictEqual(resolves[0].body.actionId, "ra-1");
+      assert.strictEqual(resolves[0].body.executionReconciliation.runId, "r1");
+      assert.strictEqual(resolves[0].body.executionReconciliation.actionOutcome, "completed");
+      assert.strictEqual(b.wakes.length, 1, "the bot wakes itself on the task");
+    });
+  }
+
+  await check("the board loses a durable attempt's run mid-work — nothing said under it, its settlement is reconciled once the worker stops, the answer goes out once under the new run", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const att = fakeAttempts();
@@ -1725,7 +1771,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.strictEqual(launches, 1);
   });
 
-  await check("EM#626: the model hands its card on itself, then the bot restarts — the answer is posted once as a comment, and the hand-off stands", async () => {
+  await check("the model hands its card on itself, then the bot restarts — the answer is posted once as a comment, and the hand-off stands", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const seen = [];
@@ -1751,7 +1797,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.strictEqual(b.writes.filter((x) => x.body.comment?.includes(id)).length, 1, "never twice");
   });
 
-  await check("EM#626: the board loses the run and the worker ends before the watch looks — still reconciled, and answered once under the new run", async () => {
+  await check("the board loses the run and the worker ends before the watch looks — still reconciled, and answered once under the new run", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const att = fakeAttempts();
@@ -1769,7 +1815,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.ok(posted[0].body.comment.startsWith(LOST_NOTE_START));
   });
 
-  await check("EM#626: a person holds the card while the bot is away and the board cancels its run — the restarted bot stops the worker", async () => {
+  await check("a person holds the card while the bot is away and the board cancels its run — the restarted bot stops the worker", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const seen = [];
@@ -1785,7 +1831,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.strictEqual(b.issues.get("t-1").status, "blocked", "the person's hold stands");
   });
 
-  await check("EM#626: the board loses the run during a going-on after a wait already done — reconciled, and answered once under the new run", async () => {
+  await check("the board loses the run during a going-on after a wait already done — reconciled, and answered once under the new run", async () => {
     const b = board([task("t-1", { runs: run("r1") }), task("t-2", { assigneeAgentId: null, status: "done" })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const att = fakeAttempts();
@@ -1825,7 +1871,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     }, {}],
   ];
   for (const [name, make, opts] of admitted) {
-    await check(`EM#626: ${name} — its worker runs on, live and across a restart, and its own answer goes out once`, async () => {
+    await check(`${name} — its worker runs on, live and across a restart, and its own answer goes out once`, async () => {
       const b = make();
       const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
       const att = fakeAttempts();
@@ -1848,7 +1894,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     });
   }
 
-  await check("EM#626: the board loses the run, then a person cancels the card — the worker is still stopped", async () => {
+  await check("the board loses the run, then a person cancels the card — the worker is still stopped", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const att = fakeAttempts();
@@ -1863,7 +1909,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.deepStrictEqual(att.stopped, [seen[0].attemptId], "the cancel stops the worker");
   });
 
-  await check("EM#626: the model hands its card on, the bot restarts, the recipient checks it out — the answer is still posted once, and the recipient keeps it", async () => {
+  await check("the model hands its card on, the bot restarts, the recipient checks it out — the answer is still posted once, and the recipient keeps it", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const seen = [];
@@ -1889,7 +1935,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.strictEqual(b.comments.get("t-1").filter((c) => c.body.includes(id)).length, 1, "never twice");
   });
 
-  await check("EM#626: a provider killed outright is answered blocked, naming the kill — never the generic fallback", async () => {
+  await check("a provider killed outright is answered blocked, naming the kill — never the generic fallback", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
     const seen = [];
@@ -2419,7 +2465,7 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     await check("R58: a person's hold, another person's title edit, then the Foreman's note: the hold stands", async () => {
       const b = mirrored();
       move(b);
-      b.reassert("t-1", SYNC);                         // uncredited: Ray's
+      b.reassert("t-1", SYNC);                         // uncredited: a person's
       b.edit("t-1", OTHER, "title", "Retry window, revised");
       noteWrite(b); notePost(b);
       const all = activityOf(b);
@@ -3049,6 +3095,56 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
       assert.match(mine[0].body, /^Nothing has changed since my last answer: Need the spec\./);
     }
     assert.strictEqual(prompts.length, 1, "a re-wake started the model");
+  });
+
+  // SLA-2088, the 19:45 burst: an unblock wake for comments the answer
+  // already covered. The same re-wakes on wakes Paperclip does not hold to a
+  // comment end with nothing said, the card back in its block.
+  await check("SLA-2088: with PAPERCLIP_REWAKE off, re-wakes that need no comment end with no comment, the card back in its block", async () => {
+    const mirror = /^source: \S+#\d+$/;
+    const b = board([task("t-1", { description: "source: acme/app#12\nstage review", runs: run("r1"), requestDepth: 0 })]);
+    const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
+    const prompts = [];
+    const answer = async (p) => { prompts.push(p); return `Need the spec.\n${OUTCOME_MARK} blocked`; };
+    await poller(b, answer, { stateFile, externalWriter: mirror }).tick();
+    const posted = b.comments.get("t-1").length;
+    for (const [r, wakeReason] of [["r2", "issue_unblock_requested"], ["r3", "issue_commented"]]) {
+      b.runs.set("t-1", run(r));
+      b.issues.get("t-1").status = "in_progress";
+      (b.state.wakes ??= {})[r] = { wakeReason };
+      await poller(b, answer, { stateFile, externalWriter: mirror }).tick();
+      await poller(b, answer, { stateFile, externalWriter: mirror }).tick();
+      assert.strictEqual(b.comments.get("t-1").length, posted, `${r}: ${JSON.stringify(b.comments.get("t-1").at(-1))}`);
+      assert.strictEqual(b.issues.get("t-1").status, "blocked", r);
+      assert.strictEqual(b.runs.get("t-1")[0].status, "succeeded", `${r}: the run was not ended`);
+      const mine = b.writes.filter((w) => w.runId === r);
+      assert.ok(mine.length && mine.every((w) => !("comment" in w.body)) && mine.some((w) => w.body[QUIET_MARK] === 0), JSON.stringify(mine));
+    }
+    assert.strictEqual(prompts.length, 1, "a re-wake started the model");
+  });
+
+  // SLA-2088, the 21:18 burst: handed in review, answered, then a wake for the
+  // comments the hand-off came with and Paperclip's review-path recovery.
+  await check("SLA-2088: a card answered in review, then a comment wake and the review-path recovery: no new comment, the review left as it is", async () => {
+    const b = board([task("t-1", { status: "in_review", runs: run("r1"), requestDepth: 0, createdByAgentId: "agent-po",
+      comments: [{ id: "f1", authorAgentId: "agent-po", createdAt: "2026-01-02T00:00:00Z", body: "Review this, please." }] })]);
+    (b.state.wakes ??= {}).r1 = { wakeReason: "issue_assigned" };
+    const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
+    let calls = 0;
+    const answer = async () => { calls++; return `Reviewed: it does what the issue asks.\n${OUTCOME_MARK} review`; };
+    await poller(b, answer, { stateFile }).tick();
+    const posted = b.comments.get("t-1").length;
+    assert.strictEqual(b.comments.get("t-1").filter((c) => c.createdByRunId === "r1").length, 1, "the answer");
+    for (const [r, wakeReason] of [["r2", "issue_commented"], ["r3", "issue_review_path_lost"]]) {
+      b.runs.set("t-1", run(r));
+      (b.state.wakes ??= {})[r] = { wakeReason };
+      await poller(b, answer, { stateFile }).tick();
+      assert.strictEqual(b.comments.get("t-1").length, posted, `${r}: ${JSON.stringify(b.comments.get("t-1").at(-1))}`);
+      assert.strictEqual(b.runs.get("t-1")[0].status, "succeeded", `${r}: the run was not ended ${JSON.stringify(b.writes)} ${b.issues.get("t-1").status}`);
+      assert.deepStrictEqual(b.writes.filter((w) => w.runId === r).map((w) => w.body), [{ [QUIET_MARK]: 0 }], r);
+    }
+    assert.strictEqual(b.issues.get("t-1").status, "in_review", JSON.stringify(b.writes));
+    assert.strictEqual(calls, 1);
   });
 
   await check("model-work triggers: PAPERCLIP_REWAKE=2 looks again twice, the second told to escalate, then the note", async () => {

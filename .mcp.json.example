@@ -6,7 +6,7 @@
     },
     "my-database": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-postgres", "postgresql://user:pass@host:5432/dbname"]
+      "args": ["-y", "@modelcontextprotocol/server-postgres@0.6.2", "postgresql://user:pass@host:5432/dbname"]
     }
   }
 }

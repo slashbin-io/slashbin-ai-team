@@ -203,9 +203,15 @@ daily.
 where the server is.
 
 <details>
-<summary>Writing <code>schedules.json</code> by hand</summary>
+<summary>The shape of a job</summary>
 
-Jobs live in `<BOT_STATE_DIR>/schedules.json`. You rarely need to touch it, but:
+Each bot keeps its own list (in private-channel mode, one per channel folder), written only by
+the bot. It lives on the bot's machine under `BOT_RECORD_DIR`, or in a company record
+service when `COMPANY_RECORD_BASE_URL`, `COMPANY_RECORD_READ_TOKEN` and
+`SLASHBIN_STATE_SIGNING_KEY__TEAM_BOT` are all set. Setting only some of the three is refused: no
+job runs until the rest are set or all are removed. You never edit them by hand: ask the
+bot, or run the schedule skill, which leaves a request the bot applies when the reply ends. A job
+looks like:
 
 ```json
 [
@@ -223,8 +229,8 @@ Five fields: `minute hour day month weekday`, weekday `0` = Sunday. **Only `*` a
 comma-separated numbers** — write `1,2,3,4,5`, never `1-5`, which parses as `1` and
 would fire on Mondays alone. The tooling rejects a range rather than accepting one.
 
-Add `"expires": "2026-12-31T00:00:00Z"` for a one-shot. Every run is appended to
-`job-history.jsonl`. A run missed during a restart or a gateway blip is recovered.
+Add `"expires": "2026-12-31T00:00:00Z"` for a one-shot. Every run is recorded in
+the company record's `job_runs` table (`COMPANY_RECORD_BASE_URL`, `SLASHBIN_EVENTS_SIGNING_KEY__JOB_RUN` to write, `COMPANY_RECORD_READ_TOKEN` to read; unset, nothing is recorded and history reads "unavailable"). A run missed during a restart or a gateway blip is recovered.
 
 A **wake-up** lives in the same file and carries `runAt` instead of `cron`:
 

@@ -295,11 +295,13 @@ For Claude Code, give the bot access to real systems with an `.mcp.json` in your
   "mcpServers": {
     "db": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-postgres", "postgresql://user:pass@host/db"]
+      "args": ["-y", "@modelcontextprotocol/server-postgres@0.6.2", "postgresql://user:pass@host/db"]
     }
   }
 }
 ```
+
+The Postgres server above is a placeholder example, not a recommendation: npm marks that package "Archived and unmaintained; no security guarantees." (https://github.com/modelcontextprotocol/servers-archived). 0.6.2 is its last release.
 
 In Claude's restricted mode, also allow the server or tool with
 `BOT_PERMISSION_ALLOW`. On Codex, MCP access requires a compatible mode and

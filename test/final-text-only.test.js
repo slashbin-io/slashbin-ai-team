@@ -29,13 +29,14 @@ function extractFn(name) {
 }
 
 const handlerSrc = extractFn("handleStreamEvent");
+const { isSyntheticMessage } = require("../lib/non-reply");
 const silentLog = { info() {}, debug() {}, warn() {}, error() {} };
 
 function run(flag, events, { finalTextOnly } = {}) {
   const handle = new Function(
-    "REPLY_FINAL_TEXT_ONLY", "ATTACH_RE",
+    "REPLY_FINAL_TEXT_ONLY", "ATTACH_RE", "isSyntheticMessage", "joinText",
     `${handlerSrc}; return handleStreamEvent;`
-  )(flag, /\.(csv|pdf)$/i);
+  )(flag, /\.(csv|pdf)$/i, isSyntheticMessage, require("../lib/join-text").joinText);
   let turnText = "";
   const state = {
     getTurnText: () => turnText,
@@ -58,6 +59,16 @@ const leaked = [
   tool("Grep"),
   text("Alex, there are 11 items in flight."),
 ];
+
+// 0. A resumed, killed run: Claude Code's synthetic "No response requested."
+//    precedes the real answer. It must never join the reply, flag on or off.
+for (const flag of [true, false]) {
+  const r = run(flag, [
+    { type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: "No response requested." }] } },
+    text("Real answer."),
+  ]);
+  assert.strictEqual(r.turnText, "Real answer.");
+}
 
 // 1. Flag on: only the text after the last tool call survives.
 {
@@ -91,12 +102,12 @@ const leaked = [
 }
 
 // 4. Flag off (every bot that does not opt in): behaviour is exactly as before —
-//    all text across tool calls is joined into the reply.
+//    all text across tool calls is joined into the reply, one paragraph apart.
 {
   const r = run(false, leaked);
   assert.strictEqual(
     r.turnText,
-    "Grep the file for titles/horizon/state.Alex, there are 11 items in flight."
+    "Grep the file for titles/horizon/state.\n\nAlex, there are 11 items in flight."
   );
 }
 
@@ -115,4 +126,21 @@ assert.ok(
   "REPLY_FINAL_TEXT_ONLY must default off"
 );
 
-console.log("final-text-only: 6 checks passed");
+// 7. A Stop hook refuses a draft: only the answer written after the refusal is
+//    posted. Event shape recorded from Claude Code 2.1.358 (stream-json).
+{
+  const refused = [
+    text("The refused draft."),
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "Stop hook feedback:\n[gate]: rewrite it" }] },
+      isSynthetic: true, hook_feedback: { event: "Stop", text_at: 20 } },
+    text("The corrected answer."),
+  ];
+  assert.strictEqual(run(true, refused).turnText, "The corrected answer.");
+  assert.strictEqual(run(false, refused, { finalTextOnly: true }).turnText, "The corrected answer.");
+  assert.strictEqual(run(false, refused).turnText, "The refused draft.\n\nThe corrected answer.");
+  // A tool result is a user event too and must not drop text.
+  const toolResult = { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } };
+  assert.strictEqual(run(true, [text("Answer."), toolResult]).turnText, "Answer.");
+}
+
+console.log("final-text-only: 7 checks passed");

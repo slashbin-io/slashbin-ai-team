@@ -32,7 +32,7 @@ In the order they write; a later writer wins on the same name.
 | # | Writer | Applies to |
 |---|---|---|
 | 1 | **Inherit** — the bot's process environment, filtered by `BOT_RUN_ENV` | every run |
-| 2 | **Harness** — the resolved paths (`BOT_STATE_DIR`, `BOT_SUMMARIES_DIR`, `BOT_ATTACHMENTS_DIR`, `BOT_OUTBOX_DIR`, `BOT_BUFFER_FILE`, `BOT_SESSIONS_FILE`, `BOT_JOB_HISTORY_FILE`, `BOT_SCHEDULES_FILE`, `BOT_CHANNEL_ID`), `CLAUDE_PLUGIN_ROOT` (Codex), and the run-kind flags (`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` on a narrow board or restricted run; `CLAUDE_CODE_DISABLE_AUTO_MEMORY` and the private `TMPDIR` on a narrow board run) | every run |
+| 2 | **Harness** — the resolved paths (`BOT_STATE_DIR`, `BOT_SUMMARIES_DIR`, `BOT_ATTACHMENTS_DIR`, `BOT_OUTBOX_DIR`, `BOT_BUFFER_FILE`, `BOT_SESSIONS_FILE`, `BOT_SCHEDULES_FILE`, `BOT_CHANNEL_ID`), `CLAUDE_PLUGIN_ROOT` (Codex), and the run-kind flags (`CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` on a narrow board or restricted run; `CLAUDE_CODE_DISABLE_AUTO_MEMORY` and the private `TMPDIR` on a narrow board run) | every run |
 | 3 | **Server channel** — the MCP servers' env (`MCP_CONFIG`, `MCP_CONFIG_EXTRA`, the repo's `.mcp.json`, read once at startup with `${VAR}` expanded against the bot's whole environment and inline values as written; the `${VAR}`s a server's command line expands are checked under rule 11), and the seat key `PAPERCLIP_RUN_AGENT_KEY` with `PAPERCLIP_RUN_ID` for a board task | Codex in `bypass`, session or parity run only |
 | 4 | **Nesting** — `CLAUDECODE`, `CLAUDE_AGENT_SDK_VERSION`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING` removed | every run |
 
@@ -47,6 +47,11 @@ see it.
 | `session` | A Discord message, a wake, a cron job |
 | `board` | A Paperclip task under `BOT_BOARD_EXECUTION` `readonly` or `engineering`: least privilege |
 | `parity` | A Paperclip task under `BOT_BOARD_EXECUTION=parity`: built as the Discord session |
+
+A board run reads its card from the prompt, not the board: the task prompt
+carries a "Card now" block (status, assignee, creator, reviewer, unblock owner
+and action, blockers) as the bridge read it just before the run. The board key
+is withheld from the run, so there is no other way for it to read the card.
 
 ## What a command can see, by runtime
 
@@ -67,7 +72,8 @@ A **credential identity** is a variable whose name says it holds a credential
 `CREDENTIALS`, `COOKIE` or `PAT` part, or a Discord or Paperclip key spelled
 without one), a Paperclip connector key named by the board configuration
 (`PAPERCLIP_API_KEY` and every `keyEnv` in `PAPERCLIP_EXTRA_BOARDS`, whatever
-`BOT_SURFACES` turns on), or the seat key. Identities are collected from **every
+`BOT_SURFACES` turns on, plus the variables `PAPERCLIP_ESCALATE_BEARER_ENV` and
+`PAPERCLIP_OWNER_KEY_ENV` name), or the seat key. Identities are collected from **every
 source**: the bot's whole process environment (not the filtered one), the MCP
 servers' env, and the seat. A variable **carries** an identity when it is named
 as one or its value contains the identity's value (at least 6 characters).
@@ -123,7 +129,10 @@ Evaluated over the final environment, for each variable:
    `constructor` and `prototype`, **refuse** the configuration: a prefix would
    select variables its operator never saw. Unset, everything is inherited,
    as before. A credential under a basic's prefix (`XDG_API_KEY`) is not a
-   basic, so it is withheld unless listed.
+   basic, so it is withheld unless listed. `NODE_ENV` configures the
+   harness's own process and is **withheld** from every run, listed or not:
+   under `production` npm would omit devDependencies in every project a run
+   installs.
 2. A **Discord** identity is **withheld** from every board and parity run,
    whoever writes it — the server channel included.
 3. A **Paperclip** identity is **withheld** from every board and parity run,

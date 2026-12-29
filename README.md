@@ -9,7 +9,7 @@ work. Assign tasks through **Paperclip**, talk through **Discord**, or use both.
 This is the harness behind the AI team building [Slashbin](https://www.slashbin.io?utm_source=github&utm_medium=readme&utm_campaign=ai-team).
 We're sharing it so you can run your own. **Free, self-hosted, MIT licensed.**
 
-[![CI](https://github.com/xrgarcia/slashbin-ai-team/actions/workflows/ci.yml/badge.svg)](https://github.com/xrgarcia/slashbin-ai-team/actions/workflows/ci.yml)
+[![CI](https://github.com/slashbin-io/slashbin-ai-team/actions/workflows/ci.yml/badge.svg)](https://github.com/slashbin-io/slashbin-ai-team/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **[Start with Paperclip →](docs/paperclip.md)** ·
@@ -96,6 +96,8 @@ Board runs are read-only by default. Choose `engineering` for scoped code work, 
 sessions. The isolated modes keep Discord memory out of board runs; `parity`
 opens the session's files and tools and needs the same trusted audience.
 
+A board run reads its card (status, assignee, creator, reviewer, unblock owner, blockers) from a "Card now" block in its prompt; it has no board key to read it with.
+
 **[Paperclip setup and task lifecycle →](docs/paperclip.md)** ·
 [Board permissions and runtime limits →](docs/paperclip-board-execution.md)
 
@@ -134,7 +136,7 @@ CLI, and a machine to run the harness. The runtime guide lists
 [additional sandbox prerequisites](docs/runtimes.md).
 
 ```bash
-git clone https://github.com/xrgarcia/slashbin-ai-team.git
+git clone https://github.com/slashbin-io/slashbin-ai-team.git
 cd slashbin-ai-team
 npm install
 ```
@@ -189,7 +191,7 @@ and agents a way to receive, transform, and deliver business events. If your nex
 project involves connecting those systems, that's where it fits.
 
 The implementation part of our engineering workflow is also open source:
-[Slashbin AI Foreman](https://github.com/xrgarcia/slashbin-ai-foreman) picks up
+[Slashbin AI Foreman](https://github.com/slashbin-io/slashbin-ai-foreman) picks up
 approved issues and opens pull requests. Connect the roles and workflow you need.
 
 ## Documentation table of contents
@@ -245,7 +247,10 @@ For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
 | `ALLOWED_USERS` | *(empty = everyone)* | User IDs allowed to drive the bot |
 | `BOT_REQUIRE_ALLOWLIST` | `false` | Refuse to start when `ALLOWED_USERS` is empty |
 | `MONITOR_CHANNELS` | *(none)* | Channels answered without an @mention |
-| `REPLY_FINAL_TEXT_ONLY` | `false` | `true` posts only the text written after the run's last tool call; anything said before a tool call is dropped from the reply |
+| `ALERT_CHANNELS` | *(none)* | Channels where a monitoring webhook posts alerts. Set with `ALERT_WEBHOOKS` and `ALERT_RUNNER`, or the alert runner stays off and the bot logs why |
+| `ALERT_WEBHOOKS` | *(none)* | Webhook ids whose messages in `ALERT_CHANNELS` are alerts. Any other message there, from a person, a bot or another webhook, is treated as it would be without the alert runner |
+| `ALERT_RUNNER` | unset | The command that answers an alert, never the model: alert text is a vendor's, not a person's request. It follows `PAPERCLIP_ROUTINE_RUNNER`'s contract (JSON on stdin: `identifier` = message id, `title` = embed title, `description` = full text; exit 0 posts stdout in a thread on the alert, exit 3 declines with no thread). Any other exit is reported in the thread. Alerts run one at a time, in `CLAUDE_CWD`, with a board run's environment and `CLAUDE_TIMEOUT_MS` |
+| `REPLY_FINAL_TEXT_ONLY` | `false` | `true` posts only the text written after the run's last tool call; anything said before a tool call, and any draft a `Stop` hook refused, is dropped from the reply |
 | `ALLOWED_CHANNELS` | *(none)* | Restrict responses to these channels |
 | `ALLOWED_BOTS` | *(none)* | Peer bot IDs allowed to interact |
 | `MAX_BOT_EXCHANGES` | `2` | Consecutive bot-to-bot exchanges before stopping |
@@ -272,7 +277,7 @@ For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
 | Variable | Default | Description |
 |---|---|---|
 | `BOT_RUNTIME` | `claude` | The agent CLI this bot runs on: `claude` (Claude Code) or `codex` (OpenAI Codex CLI). Every run the bot makes — Discord, scheduled jobs, summaries, board tasks — uses it, and `npm run doctor` checks only it. No fallback to the other, and a session is never moved between them: after a switch each channel starts fresh. Anything else stops the bot at startup. See [docs/runtimes.md](docs/runtimes.md) |
-| `BOT_MODEL` | CLI default | The model, for whichever runtime is selected, e.g. `claude-opus-5` on Claude |
+| `BOT_MODEL` | CLI default | The model, for whichever runtime is selected, e.g. `claude-opus-5-6` on Claude |
 | `CLAUDE_MODEL` | CLI default | Claude only: the model when `BOT_MODEL` is unset, as before. Set on a Codex bot, it stops the bot at startup |
 | `SUMMARIZE_MODEL` | the bot's model | A cheaper model is fine here; it must belong to the bot's runtime |
 | `BOT_BOARD_MODEL` | the bot's model | The model for Paperclip task runs; a cheaper one fits when judgement work forks to its own skill model |
@@ -297,6 +302,7 @@ For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
 | Variable | Default | Description |
 |---|---|---|
 | `BOT_STATE_DIR` | `BOT_HISTORY_DIR` | **One root for everything a bot remembers** — buffer, sessions, and the default parent for the rest |
+| `BOT_RECORD_DIR` | `~/.local/state/slashbin-ai-team/<state root name>-<hash>` | Without a company record: where the bot keeps its schedules, seen channels, checkpoints and board state. It must lie outside every folder an agent run can write (`CLAUDE_CWD`, `BOT_STATE_DIR`, the attachments and outbox folders, `BOT_CONFINE_WRITE`, `BOT_BOARD_WRITE_PATHS`), or the bot refuses to start. If you move `BOT_STATE_DIR`, set this to the old folder to keep the lists |
 | `BOT_HISTORY_DIR` | `.bot-history` | Daily summaries only — the reviewable record |
 | `BOT_ATTACHMENTS_DIR` | `<history>/attachments` | Inbound files. A `restricted` bot can always read this folder; no `BOT_PERMISSION_ALLOW` rule is needed. Worth pointing **outside any git repo** — these are arbitrary user-supplied binaries, and a working tree loses them to `git clean -x` or a re-clone |
 | `BOT_OUTBOX_DIR` | `<history>/outbox` | Files written here are sent to the user |
@@ -312,6 +318,18 @@ For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
 | `BUFFER_MAX_BYTES` | `32768` | Buffer size before rotation |
 | `BUFFER_ROTATE_PERCENT` | `40` | Oldest N% summarized away on rotation |
 | `BUFFER_TRUNCATE_RESPONSE` | `500` | Chars of each reply kept in the buffer |
+
+### Confinement and private channels
+For a bot that serves people who must not see each other's work. Both are off unless set; a bot that sets neither runs exactly as before.
+
+| Variable | Default | Description |
+|---|---|---|
+| `BOT_CONFINE` | `false` | `true`: every agent process the bot starts (each run and each summary) runs inside a [bubblewrap](https://github.com/containers/bubblewrap) sandbox that holds only its working directory, its memory, the system folders, and the agent and Node installs. The host user's home is replaced by a home of the bot's own; only the CLI sign-in is carried in. This covers the agent's Read, Grep and Glob tools as well as its shell, which Claude Code's own sandbox does not: a file outside the fence does not exist for either. A host where bubblewrap cannot run refuses to start the bot. Not supported with `BOT_RUNTIME=codex` |
+| `BOT_CONFINE_READ` | *(none)* | Comma-separated absolute paths a confined run may read: an MCP server's install folder, a shared reference folder. The skill pack and the MCP and settings files the bot is configured with are added already |
+| `BOT_CONFINE_WRITE` | *(none)* | Comma-separated absolute paths a confined run may also write |
+| `BOT_CONFINE_BWRAP` | `bwrap` | The bubblewrap binary |
+| `BOT_PRIVATE_CHANNELS` | `false` | `true`: each channel's buffer, uploads, scheduled jobs, session transcripts and summaries are kept in a folder of its own (`BOT_STATE_DIR/channels/<id>`), and a run is given only its own channel's. A summary is shown only to the channel stamped in its header. A job is run only from its own channel's file, so a run cannot schedule into another channel. Requires `BOT_CONFINE=true`, and `BOT_HISTORY_DIR`, `BOT_STATE_DIR` and `BOT_ATTACHMENTS_DIR` outside `CLAUDE_CWD` (every run sees its working directory whole); otherwise the bot refuses to start. The working directory itself is shared by every channel: anything a run writes there, every channel can read |
+| `BOT_CHANNEL_GROUPS` | unset | A JSON object of group name to an array of channel-id strings, e.g. `{"acme":["123","456"]}`. Needs `BOT_PRIVATE_CHANNELS=true`. The channels of a group share one memory: one buffer, one set of summaries, one set of scheduled jobs and one folder (`BOT_STATE_DIR/channels/group_<name>`), and a run in any of them is given that folder and no other. A channel in no group is its own scope, as before. Names match `^[a-z0-9][a-z0-9-]*$`. Summaries are stamped with the scope, so what a channel said privately before joining a group stays unpublished. Sessions and the outbox stay per channel, and a job still posts to its own channel. The bot refuses to start (exit 78) on unparseable or mis-shaped JSON, a bad name, a channel in two groups, or groups set without `BOT_PRIVATE_CHANNELS=true`. Unset, nothing changes |
 
 ### Files
 | Variable | Default | Description |
@@ -362,19 +380,36 @@ For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
 | `PAPERCLIP_EVENTS` | `on` | `off`: no board opens a live-event socket, and every board is polled at `PAPERCLIP_POLL_MS`. See [Live events](docs/paperclip.md#live-events) |
 | `PAPERCLIP_POLL_MS` | `15000` | How often the inbox is checked while a board's live events are off or down |
 | `PAPERCLIP_RECONCILE_MS` | `60000` | How often the inbox is still checked while a board's live events are up — the catch-all for anything the socket missed |
+| `PAPERCLIP_STALL_MINUTES` | `15` | How long a run of the bot's seat may sit queued before the bot says on Discord (`PAPERCLIP_STALL_CHANNEL`, else its escalation channel, else its prompt channel) that the board is not starting its runs; a seat the board has in status `error` is said at once. The message lists the stuck cards (identifier, title, link, minutes): each queued run's card as waiting, and each run the board shows running that this bot is not working as blocking (it holds a slot the queued runs need). Read-only: no run or card is changed. Once per stretch. `0` turns it off |
+| `PAPERCLIP_STALL_CHANNEL` | the escalation channel | Discord channel the stall alert goes to. Set it to the engineering channel so a stalled seat is not reported only into its own conversation |
+| `PAPERCLIP_STALL_CARD` | off | `1` also opens one new card on the board per stall stretch, assigned to the board's escalation target (`PAPERCLIP_ESCALATE_TO`): the diagnosis, the stuck cards (identifier, title, link, waiting or blocking, minutes), and a note that only a board operator can cancel a blocking run. The stuck cards are never changed. One card per stretch, kept in a file beside the board's state so a restart makes no second; a failed create is retried at the next check, and the Discord post goes out regardless. With no escalation target, or a person the board will not assign a card to, only Discord is used and a warning is logged |
 | `PAPERCLIP_INTAKE` | every status but `backlog` | The card statuses a new ask starts the model in: a comma list of `backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`, `cancelled`, or `all`. A card in any other status gets one note saying so, is put back in that status, and no model run. Read from the status before the wake checked the card out. An unknown status turns the connector off. See [Model-work triggers](docs/model-work-triggers.md) |
 | `PAPERCLIP_REWAKE` | `off` | How many times the model looks again at one ask it answered as waiting, when the card wakes with nothing new asked. `off`: each such wake gets the mechanical note, no model run. A number `N`: up to `N` looks, the last told to escalate, and the note after that. Anything else turns the connector off. See [Model-work triggers](docs/model-work-triggers.md) |
+| `PAPERCLIP_RESOLVE_OWN` | `off` | `on`: a card the seat itself left blocked (a scheduled job that failed, a run the board lost) is not treated as someone else's hold; the model is started and told to end the card fixed, handed to its owner through `process.escalate`, or put to the owner as a yes or no question. An ask the model answered as waiting, woken again with nothing it waits on an open card and no `PAPERCLIP_REWAKE` look left, is looked at once per answer the same way (a wait on an open linked card is left to resume when that card is done). An escalation the model ruled would stand, with nothing done since, is looked at once more the same way. If any of these looks still ends in a plain block, the code itself hands the card up the reporting line, else escalates to `PAPERCLIP_ESCALATE_TO`. An ask goes to the owner only when the model's outcome line names the reserved decision it is (`PAPERCLIP-OUTCOME: ask <the reserved decision>`); it is announced in that same wake, and one that names none is handed up. An ask counts only once a chat message is bound to it; if it could not be announced the card is handed up through `process.escalate` instead, and if that fails too the look is not used up and the next wake tries again. An ask an earlier answer made never counts: each answer's look gets its own. Cards a `PAPERCLIP_EXTERNAL_WRITER` pattern marks as another writer's get the same routes. With none of those routes the setting is refused: a startup problem (the board connector stays off, and `npm run doctor` reports it), and the poller throws when built. Cards a person blocked, and cards in Paperclip's reconciliation hold on a lost run, stay untouched. Anything but `on` or `off` turns the connector off. See [Model-work triggers](docs/model-work-triggers.md) |
+| `PAPERCLIP_ROUTINE_RUNNER` | unset | A command that answers a routine's card in place of a model run, for example `node scripts/routine-card.mjs`. It is split on spaces and started with no shell. A card a routine opened, with no comment on it yet, is handed to the command first as JSON on stdin (`identifier`, `title`, `description`). Exit 0: what it printed is posted as the answer (an outcome line leaves the card blocked, as from the model). Exit 3: the command declines and the model is started. Any other exit, a timeout (`CLAUDE_TIMEOUT_MS`) or no output: logged, and the model is started. The command runs in `CLAUDE_CWD` with a board run's environment, is not confined as a model run is, and may be started again for the same card, so it must be safe to repeat. Unset, every card gets the model. See [Model-work triggers](docs/model-work-triggers.md) |
+| `RUNNER_REFUSAL_PATTERNS` | Claude's: a result with `"api_error_status": 429`, or `You've hit your … limit` | A JSON array of case-insensitive regular expressions matched against a failed run's final result event and stderr. A match is a runner refusal (out of tokens, usage limit, rate limit): a board task posts nothing, is never put to anyone as a decision, and waits until the limit lifts, then runs again. A chat message gets a plain reply naming when the limit lifts, and is not re-run. Set your runner's own for Codex or another CLI. Malformed, board tasks are off |
+| `RUNNER_REFUSAL_EXIT_CODES` | *(none)* | Comma list of exit codes that mean a refusal, for a runner that signals one by its exit status |
+| `RUNNER_RESET_PATTERN` | Claude's `resets 3am (America/Chicago)` | Regular expression for when a refusal says the limit lifts: named group `iso` (any date-parseable time), or `hour` with optional `minute`, `ampm` and `zone` (an IANA zone). A stated reset is when board tasks run again |
+| `RUNNER_REFUSAL_BACKOFF_MINUTES` | `15` | How long board tasks wait after a refusal that states no reset |
+| `RUNNER_POLICY_BLOCK_PATTERNS` | Claude's `stop_reason` "refusal" shapes and the CLI's "safeguards flagged this message" notice | JSON array of regexes for a Claude policy block. A policy block stops only the card that hit it (a "stopped: Claude policy block" note, no retry) and pauses no other task |
+| `RUNNER_POLICY_BLOCK_THRESHOLD` | `3` | Policy blocks within the window, across cards, that escalate to the shared pause (as an account limit) |
+| `RUNNER_POLICY_BLOCK_WINDOW_MINUTES` | `15` | That window |
 | `PAPERCLIP_RESUME_INTERRUPTED` | off | Only for an attempt saved by a bot from before durable attempts. A board task's work now runs in a worker of its own that outlives a restart (`lib/attempts.js`, under `BOT_STATE_DIR/attempts/`): the restarted bot follows it and posts its answer, never runs it again, and a worker that died midway is answered blocked. For an older attempt, `1`: a task whose answer was cut off by a restart is run once more, under the run it started in, with a note to check what the first attempt already did before acting again — so its card is closed from the real result. Turn on only when the bot's work is safe to re-check (its jobs are idempotent). Off: the task gets the fallback reply and is left blocked |
-| `PAPERCLIP_EXTERNAL_WRITER` | — | Pattern for a task description's first line, e.g. `^source: \S+#\d+$`. A matching task's status belongs to another writer (a tracker mirror): the bot comments on it, and sets its status only to block it on an answer that waits (`PAPERCLIP-OUTCOME: blocked`, linking the tasks that answer names); it never moves it otherwise, nor changes its holder |
+| `PAPERCLIP_EXTERNAL_WRITER` | — | Pattern for a task description's first line, e.g. `^source: \S+#\d+$`. A matching task's status belongs to another writer (a tracker mirror): the bot comments on it, and sets its status only to block it on an answer that waits (`PAPERCLIP-OUTCOME: blocked`, linking the tasks that answer names); it never moves it otherwise, nor changes its holder. Its prompt says a hold on it is released only in the source |
 | `PAPERCLIP_ESCALATION_LABELS` | `Needs EM ruling` | Comma-separated label names that mark a blocked card assigned to this bot as an [escalation](docs/paperclip.md#escalations): it is worked, not refused, and stays blocked. Empty: no card is an escalation |
 | `PAPERCLIP_ESCALATE_TO` | — | First board only: who an escalation goes to when this bot cannot resolve it — `agent:<seat name or id>` or `user:<Paperclip user id>`, optionally followed by `\|Name`. Unset: the bot resolves or notes, never hands on |
 | `PAPERCLIP_ESCALATION_RETURN_TO` | the holder below on the chain | First board only: who a resolved escalation goes back to, same form as `PAPERCLIP_ESCALATE_TO`. Set it on the bottom bot of a chain to the seat that first handed the card up (the Foreman's seat, say); unset, the card goes back to whoever handed it to this bot |
 | `PAPERCLIP_ESCALATE_URL` | — | The process MCP endpoint whose `escalate` action carries the served board's hand-offs (`PAPERCLIP_ESCALATE_BOARD`): a `return` goes up the reporting line, a worked escalation back down its recorded chain, each recorded on the card. Needs `PAPERCLIP_ESCALATE_BEARER_ENV`; unset, hand-offs are direct writes |
 | `PAPERCLIP_ESCALATE_BEARER_ENV` | — | Name of the variable holding this bot's bearer for `PAPERCLIP_ESCALATE_URL`. Withheld from every run's commands |
+| `PAPERCLIP_WAKE_SKIP_URL` | — | An MCP endpoint with a `lane_for_repo` tool (input `{ repo: "owner/repo" }`, answers `{ lane }`). With `PAPERCLIP_WAKE_SKIP_LANE` and `PAPERCLIP_WAKE_SKIP_BEARER_ENV`, a wake on a card whose description has a `source: owner/repo#N` line, where that repo's lane is the one named, starts no model run and writes nothing to the card: another system dispatches that step itself. Logged once per run with the card, source and reason. A card with no source line, or a source in another lane, wakes as before; so does any card when the lookup fails (fail open, with a warning). Answered lookups are cached for 60 seconds. All three set or none |
+| `PAPERCLIP_WAKE_SKIP_LANE` | — | The lane name whose source repos are dispatched elsewhere (see `PAPERCLIP_WAKE_SKIP_URL`) |
+| `PAPERCLIP_WAKE_SKIP_BEARER_ENV` | — | Name of the variable holding this bot's bearer for `PAPERCLIP_WAKE_SKIP_URL`. Withheld from every run's commands |
+| `PAPERCLIP_OWNER_KEY_ENV` | — | Name of the variable holding a board key that authenticates as the person asks go to (first board only). With it, that person's Discord yes/no to an ask kept on the seat's own card accepts or rejects the card's pending confirmation as them, after checking the key's user is the one the ask names; without it, such an answer is refused on Discord and pointed at the card. Withheld from every run's commands |
 | `PAPERCLIP_ESCALATE_BOARD` | the first board | Origin of the board `PAPERCLIP_ESCALATE_URL` serves, e.g. `https://board.example.com`, when that is an extra board. The action belongs to one company, so only that board's hand-offs go through it, with that board's key; a value matching no board is warned and leaves every hand-off a direct write |
+| `PAPERCLIP_GRANT_ANSWERS` | `off` | `1`: a comment by the board operator on a production-grant card (`the board operator decision for SLA-N: production grant for owner/repo#N`), or on the origin card it blocks, that reads as a short unhedged yes applies the release label to that GitHub issue (with the `gh` CLI) and quotes him there; a no or anything unclear records nothing and is answered once asking for yes/no. Set it on the EM seat only. See `lib/grant-answer.js` |
 | `PAPERCLIP_ESCALATION_AUTHORITY` | — | One line telling the run what is this bot's to decide, e.g. `scope and mechanism`. Anything outside it is escalated |
 | `PAPERCLIP_ESCALATION_CHANNEL` | the prompt channel | Discord channel pinged when an escalation is handed to a person |
-| `PAPERCLIP_ESCALATION_MENTION` | — | Mention put at the head of that ping, e.g. `<@1234>` |
+| `PAPERCLIP_ESCALATION_MENTION` | — | Mention put at the head of that ping, e.g. `<@1234>` Also the only person whose yes/no answers an ask announced there (Discord user ids in it; with none set, the single `ALLOWED_USERS` entry). |
 | `BOT_BOARD_EXECUTION` | `readonly` | How a board run executes: `readonly`, `engineering` for a bot the board assigns real work, or `parity` for a run built exactly as the bot's Discord session (less the Discord credentials and other channels' conversation). Anything else keeps the connector off |
 | `BOT_BOARD_TOOLS` | `Read,Glob,Grep` | `readonly` board runs: the built-in tools a board run gets |
 | `BOT_BOARD_ENGINEERING_TOOLS` | `Read,Glob,Grep,Edit,Write,Bash` | `engineering` board runs: the built-in tools a board run gets |
@@ -388,7 +423,7 @@ For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
 | Variable | Default | Description |
 |---|---|---|
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
-| `NODE_ENV` | — | `production` disables pretty logging |
+| `NODE_ENV` | — | `production` disables pretty logging. The harness's own; no run inherits it |
 | `MAX_DISCORD_LENGTH` | `1900` | Chars per message before splitting |
 | `BOT_BOT_EXCHANGE_PRUNE_MS` | `600000` | How often bot-exchange counters reset |
 | `BOT_TYPING_INTERVAL_MS` | `8000` | How often the typing indicator refreshes |

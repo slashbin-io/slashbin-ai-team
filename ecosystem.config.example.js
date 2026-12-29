@@ -67,7 +67,7 @@ module.exports = {
         SUMMARIZE_INTERVAL_MS: '3600000',
         BOT_HISTORY_DIR: `${PO_REPO}/bot-history`,     // summaries, attachments, outbox
 
-        CLAUDE_MODEL: 'claude-opus-5',
+        CLAUDE_MODEL: 'claude-opus-5-6',
         SUMMARIZE_MODEL: 'claude-haiku-5-5',  // a cheaper model is fine here
         // 45 minutes. Node's child_process timeout sends SIGTERM at this mark
         // (bot.js spawn), which surfaces to the user as "exited with code 143".
@@ -108,7 +108,7 @@ module.exports = {
         SUMMARIZE_INTERVAL_MS: '3600000',
         BOT_HISTORY_DIR: `${EM_REPO}/bot-history`,
 
-        CLAUDE_MODEL: 'claude-opus-5',
+        CLAUDE_MODEL: 'claude-opus-5-6',
         SUMMARIZE_MODEL: 'claude-haiku-5-5',
         // 45 minutes. Node's child_process timeout sends SIGTERM at this mark
         // (bot.js spawn), which surfaces to the user as "exited with code 143".

@@ -1,21 +1,42 @@
 require("dotenv").config();
+const jobRuns = require("./lib/job-runs");
+const { ScheduleStore, keepsLocal } = require("./lib/schedule-store");
+const { recordDir, recordProblem } = require("./lib/local-record");
+const scheduleRequests = require("./lib/schedule-requests");
 const { Client, GatewayIntentBits, Partials } = require("discord.js");
 const { spawn } = require("child_process");
 const { WebSocket, WebSocketServer } = require("ws");
-const { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, statSync, appendFileSync, readdirSync, readlinkSync, renameSync, mkdtempSync, rmSync } = require("fs");
-const { basename, join, resolve } = require("path");
+const { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, statSync, appendFileSync, readdirSync, readlinkSync, renameSync, mkdtempSync, rmSync, rmdirSync } = require("fs");
+const { randomBytes } = require("crypto");
+const { startedAfterLock } = require("./lib/pid-lock");
+const { basename, dirname, join, resolve } = require("path");
 const { pipeline } = require("stream/promises");
 const { createWriteStream } = require("fs");
 const pino = require("pino");
 const summarizeCore = require("./lib/summarize-core");
+const { createChannelState } = require("./lib/channel-state");
+const { createPaperclipStore, openStateWithRetry } = require("./lib/paperclip-state");
+const { stallMessages } = require("./lib/stall-message");
 const { budgetContext, clampArgs, DEFAULT_CONTEXT_MAX_BYTES } = require("./lib/argv-budget");
-const { buildRunEnv, resolvePermissionMode, VALID_MODES, attachmentReadRule, summarizerArgs, PRIVATE_MEMORY_ENV, boardAccessKey, boardRunKind, privateMemoryDeny, boardArgs, boardSettings, boardCwdDenied, boardSecretFiles, boardHistoryDenied, resolveBoardPolicy, boardPolicyProblems, boardEngineeringRules, expand: expandPath } = require("./lib/permission-mode");
+const { buildRunEnv, resolvePermissionMode, VALID_MODES, attachmentReadRule, summarizerArgs, PRIVATE_MEMORY_ENV, boardAccessKey, boardRunKind, privateMemoryDeny, boardArgs, boardSettings, boardCwdDenied, boardSecretFiles, boardHistoryDenied, resolveBoardPolicy, boardPolicyProblems, boardEngineeringRules, discordCredential, MIN_CREDENTIAL_CHARS, expand: expandPath } = require("./lib/permission-mode");
+const { resolveConfine, confineCommand, confineProblems, readWithin, within: pathWithin, real: realPath } = require("./lib/confine");
+const privateChannels = require("./lib/private-channels");
+const { createReaskDelivery } = require("./lib/commitment-reask");
 const { isNothingToReport } = require("./lib/nothing-to-report");
+const { joinText } = require("./lib/join-text");
+const { withActionableOnly } = require("./lib/actionable-only");
+const { isNonReply, isSyntheticMessage, nonReplyCorrection } = require("./lib/non-reply");
+const { unbackedCommitments, commitmentCorrection } = require("./lib/unbacked-commitment");
 const { isWakeJob, buildWakePrompt } = require("./lib/wake");
-const { signalRefusal, normalizeSignal } = require("./lib/bridge-signal");
-const { createPaperclipPoller, paperclipBoards, boardKeyEnvs, replyCollector, parseIntake, parseRewake } = require("./lib/paperclip");
+const { signalRefusal, normalizeSignal, tokenMatches: bridgeTokenMatches } = require("./lib/bridge-signal");
+const { createOwnerAsks, createOwnerAskStore, announceAsk, announceGrantAsks, recoverUnsentAsks, answerAsk, routeReply, idsIn, replyContext, whichMessage } = require("./lib/owner-asks");
+const { parseRunnerRefusal, detectRefusal, refusalReply, createPolicyBlockCounter, DEFAULT_RULES: RUNNER_REFUSAL_DEFAULTS } = require("./lib/refusal");
+const { parseRoutineRunner, createRoutineRunner } = require("./lib/routine-runner");
+const { parseAlertConfig, isAlert, createAlertQueue } = require("./lib/alert-runner");
+const { createPaperclipPoller, paperclipBoards, boardKeyEnvs, replyCollector, parseIntake, parseRewake, parseResolveOwn, resolveOwnRouteProblem } = require("./lib/paperclip");
 const { parseContract, toolLine } = require("./lib/handoff-contract");
-const { escalateClientFor, escalateBoard } = require("./lib/process-escalate");
+const { escalateClientFor, escalateBoard, processEscalateClient } = require("./lib/process-escalate");
+const { createWakeSkip } = require("./lib/wake-skip");
 const { createAttempts } = require("./lib/attempts");
 const { createLiveEvents, eventsSetting, startBoard } = require("./lib/paperclip-events");
 const { botSurfaces, discordOffReason, PAPERCLIP_PREREQUISITE } = require("./lib/surfaces");
@@ -39,6 +60,9 @@ const log = pino({
  * config. Worse, for a value like a poll interval, a 0 that DID get through would
  * be a hot loop. Clamp explicitly and say something when the input was garbage.
  */
+/** What refusal detection reads of a run's stdout: any assistant-level refusal metadata, then the final result event. */
+function refusalStdout(state) { return [state.refusalEvidence, state.resultLine].filter(Boolean).join("\n"); }
+
 // A Claude result reports fresh input apart from cache reads and writes; Codex
 // reports one total with cache included. Log the same total for both.
 function inputTotal(usage) {
@@ -135,8 +159,11 @@ const STATE_DIR = process.env.BOT_STATE_DIR
       ? process.env.BOT_STATE_DIR
       : join(__dirname, process.env.BOT_STATE_DIR))
   : HISTORY_DIR;
+// Where an install with no company record keeps its schedules and markers; null with one.
+// Outside every folder a run can write (checked below, once those are all known).
+const RECORD_DIR = keepsLocal() ? recordDir(STATE_DIR) : null;
 
-// Board attempts: each one's worker, output and end, under the state folder (EM#626).
+// Board attempts: each one's worker, output and end, under the state folder.
 const attempts = createAttempts(STATE_DIR);
 
 // Runtime state, not memory. HISTORY_DIR holds SUMMARIES — the reviewable record
@@ -195,7 +222,7 @@ const BOARD_KIND = boardRunKind(BOARD_POLICY);
  * `bypass` reproduces the historical behaviour byte-for-byte — that is the
  * documented one-line upgrade for anyone already running this harness.
  */
-function permissionArgs(kind = "session") {
+function permissionArgs(kind = "session", attachmentsDir = ATTACHMENTS_DIR) {
   // A summary run reads untrusted chat text and needs no tools: narrow in every mode.
   if (kind === "summarizer") {
     return summarizerArgs({ tools: SUMMARIZER_TOOLS, deny: PERMISSION_DENY, settings: SESSION_SETTINGS });
@@ -206,12 +233,14 @@ function permissionArgs(kind = "session") {
     return boardArgs({ tools: BOARD_POLICY.tools, allow: [BOARD_POLICY.allow, ...boardEngineeringRules(CLAUDE_CWD, BOARD_POLICY)], cwd: CLAUDE_CWD,
       deny: [PERMISSION_DENY, ...privateMemoryDeny(boardReadDeniedPaths(), BOARD_ENGINEERING ? ["Read", "Edit"] : ["Read"])].filter(Boolean) });
   }
+  // The bot's own records are never a run's to edit: it asks through a request file.
+  const deny = [PERMISSION_DENY, ...(RECORD_DIR ? privateMemoryDeny([RECORD_DIR], ["Edit"]) : [])].filter(Boolean);
   if (PERMISSION_MODE === "bypass") {
     // Deny rules still hold under bypass (measured): nothing prompts, but a denied
-    // tool or path stays denied. Unset, the argv is the historical one.
+    // tool or path stays denied. With no rule, the argv is the historical one.
     return [
       "--allow-dangerously-skip-permissions", "--dangerously-skip-permissions",
-      ...(PERMISSION_DENY ? ["--disallowedTools", PERMISSION_DENY] : []),
+      ...(deny.length ? ["--disallowedTools", ...deny] : []),
     ];
   }
   return [
@@ -224,9 +253,9 @@ function permissionArgs(kind = "session") {
     "--setting-sources", "",
     "--add-dir", CLAUDE_CWD,
     // The bot's own uploads folder is always readable; dontAsk would deny it.
-    "--allowedTools", attachmentReadRule(ATTACHMENTS_DIR),
+    "--allowedTools", attachmentReadRule(attachmentsDir),
     ...(PERMISSION_ALLOW ? [PERMISSION_ALLOW] : []),
-    ...(PERMISSION_DENY ? ["--disallowedTools", PERMISSION_DENY] : []),
+    ...(deny.length ? ["--disallowedTools", ...deny] : []),
   ];
 }
 
@@ -264,12 +293,29 @@ function escalateBearer() {
   const name = process.env.PAPERCLIP_ESCALATE_BEARER_ENV;
   return name ? [name] : [];
 }
+// A wake on a mirrored card another system dispatches itself starts no run
+// (lib/wake-skip.js): the lookup's MCP URL, the variable holding its bearer,
+// and the lane that dispatcher owns. All three or none; the bearer is the
+// bridge's alone.
+function wakeSkipBearer() {
+  const name = process.env.PAPERCLIP_WAKE_SKIP_BEARER_ENV;
+  return name ? [name] : [];
+}
+// The owner key (first board only): the name of the variable holding a board
+// key that authenticates as the person asks go to. With it, that person's
+// verified Discord yes/no resolves an ask's confirmation on the card as them
+// (slashbin_mcp_services#597); the poller checks the key's user against the
+// ask before it writes. The bridge alone holds it; no run ever sees it.
+function ownerKeyEnv() {
+  const name = process.env.PAPERCLIP_OWNER_KEY_ENV;
+  return name && /^[A-Z][A-Z0-9_]*$/.test(name) ? [name] : [];
+}
 // A run's environment, from the one builder that sees every writer — the
 // bot's environment under BOT_RUN_ENV, the harness's paths, the MCP servers'
 // env and a board task's seat — and decides each variable over the result:
 // whether the run has it, and whether its commands can read it (buildRunEnv,
 // docs/run-environment.md). `run` is "session", "parity" or "board".
-function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null, seat = null } = {}) {
+function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null, seat = null, scheduledRun = false, requestsDir = null, memory = memoryFor(memoryScope(channelId)) } = {}) {
   return buildRunEnv({
     env: process.env,
     spec: process.env.BOT_RUN_ENV,
@@ -279,7 +325,7 @@ function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null,
     // Every configured board's key, not only the first, listener on or not;
     // and the bridge's own bearer for the escalate action: only the bridge
     // calls it, never a run (SLA-1493).
-    connectorKeys: [...boardKeyEnvs(process.env), ...escalateBearer()],
+    connectorKeys: [...boardKeyEnvs(process.env), ...escalateBearer(), ...wakeSkipBearer(), ...ownerKeyEnv()],
     mcpEnv: CODEX_MCP?.env ?? null,
     // Each server's `${VAR}`s expanded into its command line (rule 11).
     mcpRefs: CODEX_MCP?.refs ?? null,
@@ -288,21 +334,28 @@ function runEnvFor(run, { channelId = "", runOutbox = OUTBOX_DIR, tmpDir = null,
     settings: run === "session" ? null : readableSettings(),
     seat,
     tmpDir,
+    // A private bot's runs never hold its Discord login or bridge token.
+    withholdDiscord: PRIVATE_CHANNELS,
     // Publish the RESOLVED paths. This is what stops harness-owned skills from
     // rotting: a skill that reads $BOT_BUFFER_FILE cannot go stale, while one
     // that names `.po-bot-conversation-buffer.txt` breaks the moment a bot is
     // renamed — which is exactly what happened to the shipped /remember, whose
     // three hardcoded paths were ALL dead by the time anyone checked.
     published: {
-      BOT_STATE_DIR: STATE_DIR,
-      BOT_SUMMARIES_DIR: HISTORY_DIR,
-      BOT_ATTACHMENTS_DIR: ATTACHMENTS_DIR,
+      // In private mode, the run's own channel folder (memoryFor).
+      BOT_STATE_DIR: memory.state,
+      BOT_SUMMARIES_DIR: memory.summaries,
+      BOT_ATTACHMENTS_DIR: memory.attachments,
       BOT_OUTBOX_DIR: runOutbox,
-      BOT_BUFFER_FILE: BUFFER_FILE,
-      BOT_SESSIONS_FILE: SESSION_FILE,
-      BOT_JOB_HISTORY_FILE: JOB_HISTORY_FILE,
-      BOT_SCHEDULES_FILE: SCHEDULES_FILE,
+      BOT_BUFFER_FILE: memory.buffer,
+      BOT_SESSIONS_FILE: memory.sessions,
+      BOT_SCHEDULES_FILE: memory.schedules,
       BOT_CHANNEL_ID: String(channelId),
+      // A run a scheduled job started: schedule.mjs refuses to book from it (no chains).
+      ...(scheduledRun ? { BOT_SCHEDULED_RUN: "1" } : {}),
+      // Where this run leaves its schedule requests: a folder of its own, so the bot knows
+      // which run wrote each file (ingestScheduleRequests).
+      ...(requestsDir ? { BOT_SCHEDULE_REQUESTS_DIR: requestsDir } : {}),
       // Skills name their scripts under $CLAUDE_PLUGIN_ROOT, which Claude sets
       // for a plugin; Codex has no plugin folder, so the harness sets it.
       ...(CODEX && skillPacks().includes(SKILL_PACK) ? { CLAUDE_PLUGIN_ROOT: SKILL_PACK } : {}),
@@ -509,17 +562,11 @@ function channelPrompt(channelId, channelName) {
 // asked about a DM it would search everything, find nothing, and answer
 // confidently from a different conversation.
 const SUMMARIZE_SEEN = process.env.SUMMARIZE_SEEN_CHANNELS !== "false";
-const SEEN_CHANNELS_FILE = join(STATE_DIR, "seen-channels.json");
+const SEEN_CHANNELS_FILE = join(STATE_DIR, "seen-channels.json"); // the old local file: read once to seed the record
 
-function loadSeenChannels() {
-  try {
-    const raw = JSON.parse(readFileSync(SEEN_CHANNELS_FILE, "utf8"));
-    return new Set(Array.isArray(raw) ? raw : []);
-  } catch {
-    return new Set();
-  }
-}
-const seenChannels = loadSeenChannels();
+// The seen channels and the summarizer's checkpoints live in the company record
+// (lib/channel-state.js); the old local files are read once to seed it.
+let channelState = null; // created below, once BOT_NAME is known
 
 /**
  * Remember that this bot spoke here, so the summarizer can cover it later.
@@ -527,20 +574,14 @@ const seenChannels = loadSeenChannels();
  * conversation from yesterday would otherwise be invisible after a restart.
  */
 function recordSeenChannel(channelId) {
-  if (!SUMMARIZE_SEEN || seenChannels.has(channelId)) return;
-  seenChannels.add(channelId);
-  try {
-    mkdirSync(STATE_DIR, { recursive: true });
-    writeFileSync(SEEN_CHANNELS_FILE, JSON.stringify([...seenChannels], null, 2));
-  } catch (err) {
-    log.warn({ err: err.message }, "Could not persist seen channels — this channel may not be summarized");
-  }
+  if (!SUMMARIZE_SEEN || !channelState || channelState.seenIds().has(channelId)) return;
+  channelState.recordSeen(channelId).catch((err) => log.warn({ err: err.message }, "Could not persist seen channels — this channel may not be summarized"));
 }
 
 /** Configured channels, plus everywhere the bot has actually spoken. */
 function channelsToSummarize() {
   const configured = new Set(SUMMARIZE_CHANNELS);
-  if (SUMMARIZE_SEEN) for (const id of seenChannels) configured.add(id);
+  if (SUMMARIZE_SEEN && channelState) for (const id of channelState.seenIds()) configured.add(id);
   return [...configured];
 }
 
@@ -599,14 +640,17 @@ const REACTION_FAIL_EMOJI = process.env.REACTION_FAIL_EMOJI || "❌";
 
 // --- Bot identity (must be before buffer/PID config) ---
 const BOT_NAME = process.env.BOT_NAME || "bot";
+channelState = createChannelState({ bot: BOT_NAME, log, stateDir: STATE_DIR, legacySeenFile: SEEN_CHANNELS_FILE, legacyCheckpointFile: CHECKPOINT_FILE });
 
 // --- Conversation buffer config ---
 const BUFFER_FILE = join(STATE_DIR, "buffer.txt");
 // Declared here with the other state paths rather than beside the scheduler:
 // spawnClaude publishes these to the child env, and a path declared further down
 // the file is a temporal-dead-zone error waiting for the first message.
+// The schedules list lives in the company record, or in RECORD_DIR without one (lib/schedule-store.js).
+// This is the file it used to live in, read only by the one-time import; SCHEDULES_VIEW is what a run reads (rebuilt before every run).
 const SCHEDULES_FILE = join(STATE_DIR, "schedules.json");
-const JOB_HISTORY_FILE = join(STATE_DIR, "job-history.jsonl");
+const SCHEDULES_VIEW = join(STATE_DIR, "schedules-view.json");
 const SESSION_FILE = join(STATE_DIR, "sessions.json");
 
 // Files that used to live in the install directory, keyed by BOT_NAME. Moved on
@@ -631,6 +675,77 @@ const OUTBOX_DIR = process.env.BOT_OUTBOX_DIR
   ? (process.env.BOT_OUTBOX_DIR.startsWith("/") ? process.env.BOT_OUTBOX_DIR : join(__dirname, process.env.BOT_OUTBOX_DIR))
   : join(STATE_DIR, "outbox");
 const MAX_OUTBOUND_BYTES = parseInt(process.env.MAX_OUTBOUND_BYTES, 10) || 8 * 1024 * 1024;
+
+// --- Confinement and private channels (lib/confine.js, lib/private-channels.js) ---
+// Both off unless set; a bot that sets neither starts its runs exactly as before.
+const CONFINE = resolveConfine(process.env);
+const PRIVATE_CHANNELS = String(process.env.BOT_PRIVATE_CHANNELS || "").trim().toLowerCase() === "true";
+// The memory a run is given: the bot's shared records, or in private mode the
+// folder of the channel (or board scope) the run serves.
+function memoryFor(scope) {
+  if (!PRIVATE_CHANNELS) {
+    return { buffer: BUFFER_FILE, summaries: HISTORY_DIR, attachments: ATTACHMENTS_DIR, sessions: SESSION_FILE,
+      schedules: SCHEDULES_VIEW, state: STATE_DIR, home: join(STATE_DIR, "home"), write: [STATE_DIR, HISTORY_DIR, ATTACHMENTS_DIR] };
+  }
+  const p = privateChannels.channelPaths(STATE_DIR, scope);
+  return { buffer: p.buffer, summaries: p.summaries, attachments: p.attachments, sessions: p.sessions,
+    schedules: p.schedulesView, state: p.dir, dir: p.dir, home: p.home,
+    // The channel folder is the bot's: a run reads it and writes only its jobs.
+    // (Its home is bound separately, at the path the CLI expects.)
+    read: [p.dir], write: [p.jobs] };
+}
+// BOT_CHANNEL_GROUPS: named channels that share one scope (lib/private-channels.js).
+const CHANNEL_GROUPS = privateChannels.channelGroups(process.env.BOT_CHANNEL_GROUPS, { enabled: PRIVATE_CHANNELS });
+// The scope a run's private memory belongs to: its channel's group, else the
+// channel itself, or one board scope for every board task (a board run already
+// sees no Discord memory). The one place a channel becomes a scope: every
+// folder, buffer, summary stamp and view derives from what this returns.
+function memoryScope(channelId, opts = {}) {
+  return opts.noBufferContext ? "board" : CHANNEL_GROUPS.scopeOf(channelId);
+}
+// `bin args` as this bot starts them: inside the confinement when it is on.
+// `memory` is memoryFor(scope); `extraWrite` the run's own outbox and temp folder.
+function launchCommand(bin, args, { memory = memoryFor(""), extraWrite = [] } = {}) {
+  if (!CONFINE.enabled) return { bin, args };
+  const read = [...skillPacks(), ...confineConfigFiles(), ...(memory.read || []), ...CONFINE.read];
+  return confineCommand({
+    bin, args, cwd: CLAUDE_CWD, home: memory.home,
+    write: [...memory.write, ...extraWrite, ...CONFINE.write],
+    read, bwrap: CONFINE.bwrap,
+  });
+}
+// The summarizer reads only the transcript it is handed; confined, it gets a
+// home of its own and no bot memory at all.
+function summarizerLaunch(bin, args) {
+  return launchCommand(bin, args, { memory: { ...memoryFor("_summarizer"), write: [] } });
+}
+// The home a run's session transcript is written under, "" when unconfined (the
+// host user's own): a stored session is resumed only from the same home.
+function runHome(channelId, opts = {}) {
+  return CONFINE.enabled ? memoryFor(memoryScope(channelId, opts)).home : "";
+}
+// Files the CLI is told to read by path: the MCP configs and the bot's settings.
+function confineConfigFiles() {
+  const files = [];
+  for (const v of [process.env.MCP_CONFIG, process.env.MCP_CONFIG_EXTRA, process.env.BOT_SETTINGS]) {
+    const s = String(v || "").trim();
+    if (s && !s.startsWith("{")) files.push(resolve(CLAUDE_CWD, s));
+  }
+  return files;
+}
+// The text of every config a run is handed: each inline one, each file, and the
+// repo's own .mcp.json, which the CLI loads from the working directory.
+function configSources() {
+  const out = [];
+  for (const [name, v] of [["MCP_CONFIG", process.env.MCP_CONFIG], ["MCP_CONFIG_EXTRA", process.env.MCP_CONFIG_EXTRA], ["BOT_SETTINGS", process.env.BOT_SETTINGS]]) {
+    const s = String(v || "").trim();
+    if (s.startsWith("{")) out.push({ name, text: s });
+  }
+  for (const f of [...confineConfigFiles(), join(CLAUDE_CWD, ".mcp.json")]) {
+    try { out.push({ name: f, text: readFileSync(f, "utf8") }); } catch { /* absent */ }
+  }
+  return out;
+}
 
 // --- Exit codes ---
 // A process manager restarts on failure, which is right for a crash and wrong for
@@ -670,6 +785,71 @@ if (SURFACES.errors.length) {
 for (const note of SURFACES.notes) log.warn(note);
 const DISCORD_ON = SURFACES.discord;
 const PAPERCLIP_BOARDS = SURFACES.paperclip ? CONFIGURED_BOARDS : [];
+// Asks to a person, announced on Discord and answered there (lib/owner-asks.js).
+// The bindings live in the company record, sharded (lib/owner-asks.js createOwnerAskStore),
+// and are read whole or the feature is off: read as empty it would announce every ask
+// again. The old local file is read once to seed the record. Opened with the boards below.
+// OWNER_RELAYS maps a board to the poller's relay.
+let OWNER_ASKS = null;
+const OWNER_RELAYS = {};
+// The bot's own messages in a channel from just before `fromMs` on, paged forward however many pages that takes.
+// A fetch that fails throws: the caller then sends nothing.
+const DISCORD_EPOCH = 1420070400000n;
+const botMessagesSince = async (channel, fromMs) => {
+  if (!Number.isFinite(fromMs)) throw new Error("the ask has no creation time");
+  let after = String((BigInt(Math.max(0, fromMs - 60_000)) - DISCORD_EPOCH) << 22n);
+  const mine = [];
+  for (;;) {
+    const page = await channel.messages.fetch({ limit: 100, after });
+    if (!page.size) return mine;
+    // Oldest first within the page (a page comes newest first), so the list is in creation order for the matcher.
+    for (const m of [...page.values()].sort((x, y) => (BigInt(x.id) < BigInt(y.id) ? -1 : 1))) if (m.author?.id === client.user?.id) mine.push({ id: m.id, content: m.content });
+    after = page.reduce((top, m) => (BigInt(m.id) > BigInt(top) ? m.id : top), after);
+  }
+};
+// Settled once at startup, before any reply is routed (see the two routeReply calls in the message handler).
+let ownerAsksRecovery = Promise.resolve();
+// A failed open (a transient record read, a timeout) is retried with bounded backoff until it succeeds: without
+// it, asks to a person stay off Discord until the next restart. The first attempt is awaited at startup; the
+// retries run in the background, and each one builds a fresh store.
+const OWNER_ASKS_RETRY_MS = [5_000, 15_000, 60_000];
+const OWNER_ASKS_RETRY_REPEAT_MS = 300_000;
+const tryOpenOwnerAsks = async () => {
+  try {
+    const store = createOwnerAskStore({ store: channelState.store, bot: BOT_NAME, legacyFile: join(STATE_DIR, "owner-asks.json"), log });
+    if (!(await store.open())) return false;
+    OWNER_ASKS = createOwnerAsks({ store });
+    ownerAsksRecovery = (async () => {
+      if (!client) return;
+      if (!client.isReady()) await new Promise((res) => client.once("ready", res));
+      const n = await recoverUnsentAsks({ registry: OWNER_ASKS, scan: async (channelId, fromMs) => {
+        const ch = await resolveBridgeChannel(channelId, { ownerAsk: true });
+        if (!ch) throw new Error("channel unreachable");
+        return botMessagesSince(ch, fromMs);
+      } });
+      if (n) log.info({ adopted: n }, "Owner asks sent before a restart recovered from the channel");
+    })().catch((err) => log.warn({ err: err.message }, "Owner-ask recovery did not finish"));
+    return true;
+  } catch (err) {
+    log.error({ err: err.message }, "Owner-asks state unreadable — asks to a person are not announced on Discord until it is fixed");
+    return false;
+  }
+};
+const openOwnerAsks = async () => {
+  if (await tryOpenOwnerAsks()) return;
+  log.error("Owner-asks state not readable from the company record — asks to a person are not announced on Discord until it is; retrying");
+  let attempt = 0;
+  const again = () => {
+    const delay = OWNER_ASKS_RETRY_MS[attempt] ?? OWNER_ASKS_RETRY_REPEAT_MS;
+    attempt++;
+    setTimeout(async () => {
+      if (await tryOpenOwnerAsks()) { log.info({ attempts: attempt + 1 }, "Owner-asks state opened; asks to a person are announced on Discord again"); return; }
+      log.warn({ attempt: attempt + 1, nextInMs: OWNER_ASKS_RETRY_MS[attempt] ?? OWNER_ASKS_RETRY_REPEAT_MS }, "Owner-asks state still not readable; retrying");
+      again();
+    }, delay).unref?.();
+  };
+  again();
+};
 const PAPERCLIP_EVENTS = eventsSetting(process.env.PAPERCLIP_EVENTS);
 if (PAPERCLIP_BOARDS.length && PAPERCLIP_EVENTS.problem) log.warn(PAPERCLIP_EVENTS.problem);
 if (!DISCORD_ON) log.info(discordOffReason(SURFACES));
@@ -701,6 +881,26 @@ if (!VALID_MODES.includes(PERMISSION_MODE)) {
 if (RUNTIME.problems.length) {
   for (const problem of RUNTIME.problems) log.fatal(problem);
   process.exit(EXIT_CONFIG);
+}
+// Confinement and private channels hold or the bot does not start: a bot set
+// to keep channels apart never runs with them together.
+{
+  const problems = [
+    ...confineProblems(CONFINE),
+    ...(CONFINE.enabled && CODEX ? ["BOT_CONFINE=true is not supported with BOT_RUNTIME=codex yet — Codex runs under its own sandbox"] : []),
+    ...privateChannels.privateProblems({
+      enabled: PRIVATE_CHANNELS, confined: CONFINE.enabled, cwd: realPath(CLAUDE_CWD),
+      historyDir: realPath(HISTORY_DIR), stateDir: realPath(STATE_DIR), attachmentsDir: realPath(ATTACHMENTS_DIR),
+      within: pathWithin,
+    }),
+    ...CHANNEL_GROUPS.problems,
+    ...(PRIVATE_CHANNELS ? privateChannels.configCredentialProblems(configSources(), process.env, discordCredential, MIN_CREDENTIAL_CHARS) : []),
+  ];
+  if (problems.length) {
+    for (const problem of problems) log.fatal(problem);
+    process.exit(EXIT_CONFIG);
+  }
+  if (CONFINE.enabled) log.info({ read: CONFINE.read, write: CONFINE.write, privateChannels: PRIVATE_CHANNELS }, "Confined: every run sees only its working directory and the memory it is given");
 }
 log.info({ runtime: RUNTIME.name, source: RUNTIME.source, bin: RUNTIME.bin, model: RUNTIME.model, ...(CODEX ? { version: RUNTIME.version } : {}) },
   `Runtime: ${RUNTIME.name} — every run of this bot uses it`);
@@ -746,6 +946,15 @@ if (PERMISSION_MODE === "bypass") {
     { source: PERMISSION_MODE_SOURCE },
     "Permission mode is bypass — this bot runs with ALL tools and no permission checks. Anyone allowed to talk to it can run arbitrary commands on this host. Remove it to fall back to BOT_ALLOWED_TOOLS."
   );
+  // Said, not refused: 2.8 kept the same list where the same run could write it, and
+  // a refusal would stop that install on upgrade (SECURITY.md, "Out of scope").
+  if (RECORD_DIR && !CONFINE.enabled) {
+    log.warn(
+      { records: RECORD_DIR },
+      "The bot's schedules and checkpoints are files its user owns, so a command run by this bot can change them. " +
+        (CODEX ? "BOT_CONFINE does not support BOT_RUNTIME=codex yet." : "Set BOT_CONFINE=true to keep every run away from them.")
+    );
+  }
 } else {
   log.info(
     { tools: ALLOWED_TOOLS, source: PERMISSION_MODE_SOURCE },
@@ -764,6 +973,14 @@ try {
   process.exit(EXIT_CONFIG);
 }
 
+if (RECORD_DIR) {
+  const problem = recordProblem(RECORD_DIR, [CLAUDE_CWD, STATE_DIR, HISTORY_DIR, ATTACHMENTS_DIR, OUTBOX_DIR, ...CONFINE.write, ...BOARD_POLICY.writePaths]);
+  if (problem) {
+    log.fatal(problem);
+    process.exit(EXIT_CONFIG);
+  }
+}
+
 // Opt-in strict mode. Default stays permissive so "invite the bot and talk to it"
 // remains the five-minute first run; operators who want the guarantee set this.
 if (process.env.BOT_REQUIRE_ALLOWLIST === "true" && ALLOWED_USER_IDS.length === 0) {
@@ -780,7 +997,12 @@ const PID_FILE = join(__dirname, `.${BOT_NAME}.pid`);
 (() => {
   try {
     const existingPid = parseInt(readFileSync(PID_FILE, "utf8").trim(), 10);
-    if (existingPid && existingPid !== process.pid) {
+    const lockMtimeMs = statSync(PID_FILE).mtimeMs;
+    // A pid that started after this lock was written was reused (a sibling bot
+    // after a reboot passes every check below: same bot.js, same cwd). lib/pid-lock.js
+    if (existingPid && existingPid !== process.pid && startedAfterLock(existingPid, lockMtimeMs)) {
+      log.warn({ existingPid }, "Lock names a pid that started after the lock was written — stale, taking over");
+    } else if (existingPid && existingPid !== process.pid) {
       try {
         process.kill(existingPid, 0); // throws if process doesn't exist
         // Verify it's actually a bot.js MAIN process for THIS bot instance.
@@ -920,10 +1142,16 @@ async function resolveBridgeChannel(channelId, ctx) {
   return null;
 }
 
-const wss = new WebSocketServer({ port: WS_PORT, host: WS_HOST });
-log.info({ port: WS_PORT }, "WebSocket bridge listening");
+// A private bot's runs share the host's network, so loopback is no boundary
+// for it: any run could connect, register as an agent or wake another
+// channel's jobs. Its bridge takes only callers that hold BRIDGE_TOKEN (which
+// its runs never get), and without one it does not open at all.
+const BRIDGE_NEEDS_TOKEN = PRIVATE_CHANNELS;
+const wss = BRIDGE_NEEDS_TOKEN && !BRIDGE_TOKEN ? null : new WebSocketServer({ port: WS_PORT, host: WS_HOST });
+if (wss) log.info({ port: WS_PORT, token: BRIDGE_NEEDS_TOKEN }, "WebSocket bridge listening");
+else log.warn({ port: WS_PORT }, "WebSocket bridge not opened: a private-channel bot needs BRIDGE_TOKEN for it");
 
-wss.on("connection", (ws) => {
+wss?.on("connection", (ws) => {
   let agentId = null;
   let heartbeatMisses = 0;
 
@@ -947,6 +1175,12 @@ wss.on("connection", (ws) => {
     }
 
     if (msg.type === "handshake") {
+      if (BRIDGE_NEEDS_TOKEN && !bridgeTokenMatches(msg.token, BRIDGE_TOKEN)) {
+        log.warn({ agentId: msg.agentId }, "Bridge handshake refused: no valid BRIDGE_TOKEN");
+        try { ws.send(JSON.stringify({ type: "handshake_ack", success: false, message: "BRIDGE_TOKEN required" })); } catch { /* ignore */ }
+        ws.close();
+        return;
+      }
       agentId = msg.agentId;
       connectedAgents.set(agentId, {
         ws,
@@ -971,6 +1205,7 @@ wss.on("connection", (ws) => {
     // would buy no safety — the boundary is the token or loopback, below — and
     // would cost every user a concept they do not need.
     if (msg.type === "signal") {
+      // A private bot's bridge is open only with a token, which this enforces.
       const refusal = signalRefusal({ token: msg.token, host: WS_HOST, expectedToken: BRIDGE_TOKEN });
       if (refusal) {
         log.warn({ agentId, name: msg.name, host: WS_HOST }, refusal);
@@ -1067,7 +1302,7 @@ wss.on("connection", (ws) => {
  * Route a Discord message to connected agents.
  * Returns true if at least one agent received it.
  */
-function routeToAgents(discordMsg, prompt) {
+function routeToAgents(discordMsg, prompt, replyTo = null) {
   let routed = false;
   for (const [id, agent] of connectedAgents) {
     const listenChannels = agent.channels?.listen || [];
@@ -1078,6 +1313,7 @@ function routeToAgents(discordMsg, prompt) {
         userId: discordMsg.author.id,
         username: discordMsg.author.username,
         text: prompt,
+        ...(replyTo ? { replyTo } : {}),
         messageId: discordMsg.id,
         attachments: discordMsg.attachments.map(a => ({
           filename: a.name,
@@ -1110,35 +1346,51 @@ function formatBufferLine(channelName, author, text, fileRefs) {
   return line;
 }
 
-function appendToBuffer(line) {
-  appendFileSync(BUFFER_FILE, line + "\n");
+// In private mode each channel keeps its own buffer (lib/private-channels.js);
+// `channelId` names it. Otherwise, and for a null channel, the one shared buffer.
+function bufferFileFor(channelId = null) {
+  return PRIVATE_CHANNELS && channelId ? memoryFor(memoryScope(channelId)).buffer : BUFFER_FILE;
 }
 
-function readBuffer() {
+// A channel's own buffer is never read or written through a link
+// (lib/private-channels.js readOwn/appendOwn/writeOwn).
+function appendToBuffer(line, channelId = null) {
+  const file = bufferFileFor(channelId);
+  if (file === BUFFER_FILE) return appendFileSync(file, line + "\n");
+  mkdirSync(dirname(file), { recursive: true });
+  privateChannels.appendOwn(file, line + "\n");
+}
+
+function readBuffer(channelId = null) {
+  const file = bufferFileFor(channelId);
+  if (file !== BUFFER_FILE) return privateChannels.readOwn(file);
   try {
-    return readFileSync(BUFFER_FILE, "utf8");
+    return readFileSync(file, "utf8");
   } catch {
     return "";
   }
 }
 
-function getBufferSize() {
+function getBufferSize(channelId = null) {
+  const file = bufferFileFor(channelId);
+  if (file !== BUFFER_FILE) return privateChannels.sizeOwn(file);
   try {
-    return statSync(BUFFER_FILE).size;
+    return statSync(file).size;
   } catch {
     return 0;
   }
 }
 
-let rotating = false;
+const rotating = new Set();
 
-async function rotateBuffer() {
-  if (rotating) return;
-  if (getBufferSize() <= BUFFER_MAX_BYTES) return;
-  rotating = true;
+async function rotateBuffer(channelId = null) {
+  const file = bufferFileFor(channelId);
+  if (rotating.has(file)) return;
+  if (getBufferSize(channelId) <= BUFFER_MAX_BYTES) return;
+  rotating.add(file);
 
   try {
-    const content = readBuffer();
+    const content = readBuffer(channelId);
     const lines = content.split("\n").filter(Boolean);
     // Keep the newest 60%, summarize the oldest 40%
     const cutIndex = Math.floor(lines.length * (envInt("BUFFER_ROTATE_PERCENT", 40, { min: 1 }) / 100));
@@ -1153,7 +1405,10 @@ async function rotateBuffer() {
       try {
         const summary = await summarizeBufferLines(oldLines);
         const date = new Date().toISOString().split("T")[0];
-        writeSummary("buffer-rotation", date, oldLines.length, summary, null, "buffer-rotation");
+        // A private channel's rotation summary is stamped with that channel, so
+        // only it is shown the summary again.
+        const owner = file === BUFFER_FILE ? null : memoryScope(channelId);
+        writeSummary("buffer-rotation", date, oldLines.length, summary, owner, "buffer-rotation");
         rotLog.info({ date, lines: oldLines.length }, "Rotation summary saved");
       } catch (err) {
         rotLog.warn({ err: err.message }, "Failed to summarize during rotation, trimming anyway");
@@ -1161,25 +1416,26 @@ async function rotateBuffer() {
 
       // Clean up orphaned attachments
       const keepContent = keepLines.join("\n");
-      cleanOrphanedAttachments(keepContent);
+      cleanOrphanedAttachments(keepContent, file === BUFFER_FILE ? ATTACHMENTS_DIR : memoryFor(memoryScope(channelId)).attachments);
     }
 
     // Write back only the kept lines
-    writeFileSync(BUFFER_FILE, keepLines.join("\n") + "\n");
+    if (file === BUFFER_FILE) writeFileSync(file, keepLines.join("\n") + "\n");
+    else privateChannels.writeOwn(file, keepLines.join("\n") + "\n");
   } finally {
-    rotating = false;
+    rotating.delete(file);
   }
 }
 
-function cleanOrphanedAttachments(bufferContent) {
+function cleanOrphanedAttachments(bufferContent, dir = ATTACHMENTS_DIR) {
   // A file drops out of the buffer long before the conversation about it ends —
   // the Claude session still holds its path and will Read it. Only reap files
   // older than the window the summaries cover.
   const minAgeMs = SUMMARY_LOOKBACK_HOURS * 3600000;
   try {
-    const files = readdirSync(ATTACHMENTS_DIR);
+    const files = readdirSync(dir);
     for (const file of files) {
-      const filePath = join(ATTACHMENTS_DIR, file);
+      const filePath = join(dir, file);
       if (bufferContent.includes(filePath)) continue;
       try {
         if (Date.now() - statSync(filePath).mtimeMs < minAgeMs) continue;
@@ -1222,6 +1478,7 @@ async function collectAttachments(msg) {
 
 async function recordMessage(msg) {
   const channelName = msg.channel.name || "DM";
+  const channelId = msg.channel.id;
   const author = msg.author.username || msg.author.tag;
   const text = msg.content || "";
 
@@ -1230,7 +1487,7 @@ async function recordMessage(msg) {
   const failures = [];
   for (const { attachment, messageId, source } of await collectAttachments(msg)) {
     try {
-      const savedPath = await downloadAttachmentPersistent(attachment, messageId);
+      const savedPath = await downloadAttachmentPersistent(attachment, messageId, channelId);
       fileRefs.push({
         name: attachment.name || "file",
         size: attachment.size || 0,
@@ -1251,17 +1508,17 @@ async function recordMessage(msg) {
   if (!text && fileRefs.length === 0) return { fileRefs, failures };
 
   const line = formatBufferLine(channelName, author, text, fileRefs);
-  appendToBuffer(line);
+  appendToBuffer(line, channelId);
 
   // Check if rotation needed (async, don't block)
-  if (getBufferSize() > BUFFER_MAX_BYTES) {
-    rotateBuffer().catch(err => log.warn({ err: err.message }, "Buffer rotation failed"));
+  if (getBufferSize(channelId) > BUFFER_MAX_BYTES) {
+    rotateBuffer(channelId).catch(err => log.warn({ err: err.message }, "Buffer rotation failed"));
   }
 
   return { fileRefs, failures };
 }
 
-function recordBotResponse(channelName, responseText) {
+function recordBotResponse(channelName, responseText, channelId = null) {
   if (!responseText || !responseText.trim()) return;
 
   let text = responseText.trim();
@@ -1272,7 +1529,7 @@ function recordBotResponse(channelName, responseText) {
 
   const botName = client ? (client.user ? (client.user.username || client.user.tag) : "Bot") : BOT_NAME;
   const line = formatBufferLine(channelName, botName, text, null);
-  appendToBuffer(line);
+  appendToBuffer(line, channelId);
 }
 
 // --- Persistent attachment handling ---
@@ -1298,7 +1555,7 @@ function isTextAttachment({ name = "", contentType = "" }) {
     || TEXT_EXTENSIONS.some(ext => n.endsWith(ext));
 }
 
-async function downloadAttachmentPersistent(attachment, messageId) {
+async function downloadAttachmentPersistent(attachment, messageId, channelId = null) {
   const { Readable } = require("stream");
   // attachment.name is user-controlled — strip separators so it cannot escape
   // ATTACHMENTS_DIR.
@@ -1309,7 +1566,10 @@ async function downloadAttachmentPersistent(attachment, messageId) {
   // silently handed back the FIRST file's contents for the second one. The bot
   // would describe two attachments and read one, with no error anywhere.
   // attachment.id is a Discord snowflake: unique per file, forever.
-  const savePath = join(ATTACHMENTS_DIR, `${attachment.id}-${safeName}`);
+  // In private mode a file lands in its channel's own folder.
+  const dir = PRIVATE_CHANNELS && channelId ? memoryFor(memoryScope(channelId)).attachments : ATTACHMENTS_DIR;
+  mkdirSync(dir, { recursive: true });
+  const savePath = join(dir, `${attachment.id}-${safeName}`);
 
   // Skip if already downloaded
   if (existsSync(savePath)) return savePath;
@@ -1364,7 +1624,7 @@ const botExchanges = new Map();
 // Where each PRIVATE_MEMORY_ENV variable points, in the same order: Discord
 // memory a board run is denied by path as well as by variable.
 function privateMemoryPaths() {
-  return [HISTORY_DIR, BUFFER_FILE, ATTACHMENTS_DIR, SESSION_FILE, JOB_HISTORY_FILE, SCHEDULES_FILE];
+  return [HISTORY_DIR, BUFFER_FILE, ATTACHMENTS_DIR, SESSION_FILE, SCHEDULES_VIEW];
 }
 // Everything a board run must not read. The private-memory paths can be moved
 // out of the state folder one by one, so they are named as well as the folder;
@@ -1374,7 +1634,7 @@ function privateMemoryPaths() {
 // those files one by one kept missing one. A bot that leaves CLAUDE_CWD at the
 // harness folder therefore gives its board runs nothing to read.
 function boardDeniedPaths() {
-  return [...privateMemoryPaths(), STATE_DIR, OUTBOX_DIR, ...new Set([__dirname, process.cwd()])];
+  return [...privateMemoryPaths(), STATE_DIR, OUTBOX_DIR, ...(RECORD_DIR ? [RECORD_DIR] : []), ...new Set([__dirname, process.cwd()])];
 }
 // What one board run cannot read: the folders above, the other copies of the
 // memory where it lies in a git repository (its history and each worktree's
@@ -1387,11 +1647,8 @@ function boardReadDeniedPaths() {
   const roots = [CLAUDE_CWD, ...BOARD_POLICY.readPaths, ...BOARD_POLICY.writePaths, ...(botSettings()?.sandbox?.filesystem?.allowRead ?? [])];
   return [...boardDeniedPaths(), ...boardHistoryDenied(privateMemoryPaths()), ...boardSecretFiles(roots, BOARD_POLICY.secretFiles)];
 }
+LEGACY_STATE.push([join(HISTORY_DIR, "schedules.json"), SCHEDULES_FILE]); // a pre-2.1 file still reaches the state root, where scripts/import-schedules.mjs reads it
 LEGACY_STATE.push([join(__dirname, `.${BOT_NAME}-sessions.json`), SESSION_FILE]);
-// Moved out of the summaries directory: a schedule is the user's, and losing it
-// to a re-clone is the kind of failure nobody notices until a job stops firing.
-LEGACY_STATE.push([join(HISTORY_DIR, "schedules.json"), SCHEDULES_FILE]);
-LEGACY_STATE.push([join(HISTORY_DIR, "job-history.jsonl"), JOB_HISTORY_FILE]);
 LEGACY_STATE.push([join(HISTORY_DIR, ".checkpoints.json"), CHECKPOINT_FILE]);
 
 /**
@@ -1501,6 +1758,9 @@ client?.on("messageCreate", async (msg) => {
   // Skip own messages (bot responses are recorded via recordBotResponse)
   if (msg.author.id === client.user?.id) return;
 
+  // A monitoring alert goes to its command, never to the model (lib/alert-runner.js).
+  if (isAlert(msg, ALERT.config)) { ALERT_QUEUE.enqueue(msg); return; }
+
   // Record ALL messages to buffer before any response filtering
   let fileRefs = [];
   let attachmentFailures = [];
@@ -1584,10 +1844,16 @@ client?.on("messageCreate", async (msg) => {
   const isDM = !msg.guild;
   const isMentioned = msg.mentions.has(client.user);
   const isMonitored = MONITOR_CHANNELS.includes(msg.channel.id);
-  if (!isDM && !isMentioned && !isMonitored) return;
+  // The one exception to "mention or monitored": the person an open ask was put
+  // to, answering it in the channel it was announced in (a bare yes/no, or a
+  // reply to the announcement). Nothing else in that channel is let in.
+  await ownerAsksRecovery;
+  const isAskAnswer = !isDM && !msg.author.bot && OWNER_ASKS
+    && routeReply({ registry: OWNER_ASKS, channelId: msg.channel.id, text: msg.content, referenceId: msg.reference?.messageId ?? null, userId: msg.author.id }).kind !== "none";
+  if (!isDM && !isMentioned && !isMonitored && !isAskAnswer) return;
 
   // Channel allowlist — if set, only respond in these channels (even for @mentions). DMs still work.
-  if (!isDM && ALLOWED_CHANNELS.length > 0 && !ALLOWED_CHANNELS.includes(msg.channel.id)) {
+  if (!isDM && !isAskAnswer && ALLOWED_CHANNELS.length > 0 && !ALLOWED_CHANNELS.includes(msg.channel.id)) {
     log.debug({ channel: msg.channel.id, bot: BOT_NAME }, "Message ignored — channel not in ALLOWED_CHANNELS");
     return;
   }
@@ -1618,18 +1884,53 @@ client?.on("messageCreate", async (msg) => {
 
   const reqLog = log.child({ channel: msg.channel.id, user: msg.author.tag, prompt: prompt.substring(0, 80) });
 
+  // --- Replies: an answer to an ask we posted, and the words being replied to ---
+  // A fresh session handed a bare "yes" has nothing to say yes to (a person
+  // replied "yes" to a posted ask and was asked "What are you saying yes to?").
+  let replied = null;
+  if (msg.reference?.messageId) {
+    try { replied = await msg.fetchReference(); } catch (err) {
+      reqLog.debug({ err: err.message }, "Could not fetch replied-to message for context");
+    }
+  }
+  let askContext = null;
+  if (!msg.author.bot && OWNER_ASKS) {
+    const route = routeReply({ registry: OWNER_ASKS, channelId: msg.channel.id, text: prompt, referenceId: msg.reference?.messageId ?? null, userId: msg.author.id });
+    if (route.kind === "resolve") {
+      const { ok, reply } = await answerAsk({ registry: OWNER_ASKS, binding: route.binding, verdict: route.verdict, text: prompt, relays: OWNER_RELAYS, link: msg.url, by: { id: msg.author.id, tag: msg.author.tag ?? msg.author.username ?? null } });
+      reqLog.info({ ask: route.binding.key, verdict: route.verdict, ok }, "Ask to a person answered on Discord");
+      if (ok) { try { await msg.react(route.verdict === "yes" ? "\u2705" : "\u274C"); } catch { /* the reply says it */ } }
+      await msg.reply({ content: reply, allowedMentions: { repliedUser: false } });
+      return;
+    }
+    if (route.kind === "which") {
+      await msg.reply({ content: whichMessage(route.open), allowedMentions: { repliedUser: false } });
+      return;
+    }
+    if (route.kind === "closed") {
+      await msg.reply({ content: "That decision was already answered.", allowedMentions: { repliedUser: false } });
+      return;
+    }
+    if (route.kind === "context") askContext = route.binding;
+  }
+  let runPrompt = prompt;
+  if (replied) {
+    runPrompt = `${replyContext({ author: replied.author?.username ?? null, content: replied.content, binding: askContext })}\n\n${prompt}`;
+  }
+
   // --- Bridge routing: if a connected agent is listening on this channel, route to it ---
-  if (routeToAgents(msg, prompt)) {
+  if (routeToAgents(msg, runPrompt, replied ? { messageId: replied.id ?? null, author: replied.author?.username ?? null, content: replied.content ?? "" } : null)) {
     reqLog.info("Message routed to connected agent via WebSocket");
     return;
   }
 
   if (prompt === "/status") {
-    const bufSize = getBufferSize();
-    const bufLines = readBuffer().split("\n").filter(Boolean).length;
+    // A private channel is told about its own buffer and files only.
+    const bufSize = getBufferSize(msg.channel.id);
+    const bufLines = readBuffer(msg.channel.id).split("\n").filter(Boolean).length;
     const running = activeProcesses.has(msg.channel.id);
     let attachCount = 0;
-    try { attachCount = readdirSync(ATTACHMENTS_DIR).length; } catch { /* ignore */ }
+    try { attachCount = readdirSync(memoryFor(memoryScope(msg.channel.id)).attachments).length; } catch { /* ignore */ }
     await msg.reply(`Buffer: ${Math.round(bufSize / 1024)}KB / ${Math.round(BUFFER_MAX_BYTES / 1024)}KB (${bufLines} messages, ${attachCount} attachments)${running ? " — **running**" : ""}`);
     return;
   }
@@ -1658,12 +1959,42 @@ client?.on("messageCreate", async (msg) => {
   const progress = createProgressReporter(msg, reqLog);
 
   try {
-    const responseText = await runClaude(prompt, msg.channel.id, reqLog, sendQueue.enqueue, { fileRefs, attachmentFailures }, channelName, progress);
+    // A person asked; "No response requested." is a failed turn, not silence
+    // (lib/non-reply.js). Hold it back and make the run answer, once.
+    let skipped = false;
+    // A promise of progress that names no card, PR or running process is held the
+    // same way (lib/unbacked-commitment.js), and re-asked once.
+    const held = [];
+    const heldItems = []; // the replies themselves: posted unchanged if the re-ask says they stand
+    const enqueue = (item) => {
+      if (typeof item === "string" && isNonReply(item)) { skipped = true; return; }
+      if (typeof item === "string") {
+        const found = unbackedCommitments(item);
+        if (found.length) { held.push(...found); heldItems.push(item); return; }
+      }
+      sendQueue.enqueue(item);
+    };
+    let responseText = await runClaude(runPrompt, msg.channel.id, reqLog, enqueue, { fileRefs, attachmentFailures }, channelName, progress);
+    if (skipped) {
+      reqLog.warn("Run answered a person with a non-reply — re-asking once");
+      responseText = await runClaude(nonReplyCorrection(msg.author.username, msg.content), msg.channel.id, reqLog, sendQueue.enqueue, {}, channelName, null);
+    }
+    if (held.length) {
+      reqLog.warn({ held }, "Run promised progress with no card, PR or process named — holding and re-asking once");
+      // The re-ask posts unfiltered: a still-flagged answer is logged, never looped on.
+      // "Nothing to report" (lib/nothing-to-report.js) means the held answer stands: it is
+      // posted as it was and the sentinel is not. Anything else is a correction, posted as
+      // its own message in place of the held answer.
+      const delivery = createReaskDelivery({ enqueue: sendQueue.enqueue, heldItems, log: reqLog });
+      // finalTextOnly whatever REPLY_FINAL_TEXT_ONLY says: the re-ask's working notes are never an answer.
+      const reasked = await runClaude(commitmentCorrection(held), msg.channel.id, reqLog, delivery.onItem, {}, channelName, null, { finalTextOnly: true });
+      responseText = delivery.settle(reasked, responseText);
+    }
     clearInterval(typing);
     await sendQueue.flush();
 
     // Record bot's response to buffer
-    recordBotResponse(channelName, responseText);
+    recordBotResponse(channelName, responseText, msg.channel.id);
   } catch (err) {
     clearInterval(typing);
     // A failed run must not leave a "working..." message sitting there forever.
@@ -1674,7 +2005,7 @@ client?.on("messageCreate", async (msg) => {
       reqLog.info({ err }, "Suppressed error from intentional kill");
     } else {
       reqLog.error({ err }, "Claude invocation failed");
-      await msg.reply(`Error: ${err.message}`);
+      await msg.reply(err.refusal ? refusalReply(err, { timeZone: BOT_TIMEZONE }) : `Error: ${err.message}`);
     }
   }
 });
@@ -1749,7 +2080,7 @@ if (client && REACTION_HANDLER_ENABLED && ALLOWED_USER_IDS.length > 0) {
         progress
       );
       await sendQueue.flush();
-      recordBotResponse(channelName, responseText);
+      recordBotResponse(channelName, responseText, reaction.message.channel.id);
 
       try {
         await reaction.message.react(REACTION_ACK_EMOJI);
@@ -1946,14 +2277,15 @@ function loadRecentSummaries() {
   }
 }
 
-function buildContextPrompt(reqLog = log) {
+function buildContextPrompt(reqLog = log, channelId = null) {
   // Summaries used to be injected whole, all of them, for the entire lookback
   // window — the one input to the command line with no ceiling on it. Two busy
   // days put this past the kernel's 128KB single-argument limit and every fresh
   // session died with `spawn E2BIG`. Budget it. See lib/argv-budget.js.
   const result = budgetContext({
-    summaries: loadRecentSummaries(),
-    buffer: readBuffer(),
+    // A private channel is given its own summaries and buffer only.
+    summaries: PRIVATE_CHANNELS ? privateChannels.channelSummaries(loadRecentSummaries(), memoryScope(channelId)) : loadRecentSummaries(),
+    buffer: readBuffer(channelId),
     maxBytes: CONTEXT_MAX_BYTES,
   });
 
@@ -2054,8 +2386,14 @@ function collectOutboxFiles(sinceMs, dir = OUTBOX_DIR) {
  * Anything else — session started, any tool call, any output — is reported to
  * the user instead. A duplicated merge is far worse than an error message.
  */
+// A runner refusal (lib/refusal.js) seen at a run's end. Settings are read at
+// load, below; until then, and when they are malformed, Claude's defaults.
+let RUNNER_REFUSAL = RUNNER_REFUSAL_DEFAULTS;
+
 function isSafeToRetryFresh(err) {
   if (!err) return false;
+  // A refused run is retried when the limit lifts, never at once: it would be refused again.
+  if (err.refusal) return false;
   // A board attempt is never run a second time in-process: a worker that died
   // may have acted, one that never started was already launched again once,
   // and one that was stopped (a cancel, a hand-on) or hit its limit ended on purpose.
@@ -2083,7 +2421,31 @@ function isSafeToRetryFresh(err) {
  * A scheduled job is a task, not a conversation — it has nothing to carry
  * forward. Each fire gets a clean session and leaves no trace in the channel's.
  */
-async function runClaude(prompt, channelId, reqLog, sendMessage, attachments = {}, channelName = "unknown", progress = null, opts = {}) {
+// Who started each run, by the folder it leaves schedule requests in. A request is read only from
+// the folder of a run this bot started, so which run wrote it is known by construction, not by
+// a stamp the run could omit or by timing: a scheduled job's run may not book another job
+// (lib/schedule-requests.js bookedByJob).
+const runOrigins = new Map(); // runId -> "job" | "person"
+async function runClaude(...args) {
+  const runId = randomBytes(8).toString("hex");
+  const origin = args[7]?.scheduledRun === true ? "job" : "person";
+  runOrigins.set(runId, origin);
+  args[7] = { ...(args[7] || {}), runId };
+  try { return await runClaudeRun(...args); }
+  finally {
+    await ingestScheduleRequests().catch((e) => log.warn(`Schedule requests not applied: ${e.message}`));
+    // Forget the run once its folder is gone or was never made; a folder still holding a request stays known.
+    let waiting = false;
+    for (const scope of scheduleScopes()) {
+      const view = PRIVATE_CHANNELS ? privateChannels.channelPaths(STATE_DIR, scope).schedulesView : SCHEDULES_VIEW;
+      try { rmdirSync(join(scheduleRequests.requestsDirFor(view), runId)); } catch (e) { if (e.code !== "ENOENT") waiting = true; }
+    }
+    if (!waiting) runOrigins.delete(runId);
+  }
+}
+async function runClaudeRun(prompt, channelId, reqLog, sendMessage, attachments = {}, channelName = "unknown", progress = null, opts = {}) {
+  try { opts = { ...opts, jobRows: await jobRuns.listRuns({ limit: 500 }) }; }
+  catch (e) { opts = { ...opts, jobHistoryError: e.message }; log.warn(`job history unavailable: ${e.message}`); }
   if (opts.ephemeral) {
     return spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channelName, null, progress, opts);
   }
@@ -2101,6 +2463,9 @@ async function runClaude(prompt, channelId, reqLog, sendMessage, attachments = {
   // channel starts fresh. Nor is a board session made under other access.
   const canResume = existingSession &&
     (existingSession.runtime || "claude") === RUNTIME.name &&
+    // A transcript lives in the home the run had: one made in another (shared
+    // vs. private, confined vs. open) cannot be found, so it is not resumed.
+    (existingSession.home || "") === runHome(channelId, opts) &&
     (!opts.noBufferContext || existingSession.access === opts.access) &&
     (Date.now() - existingSession.lastActivity) < SESSION_TIMEOUT_MS;
 
@@ -2110,6 +2475,9 @@ async function runClaude(prompt, channelId, reqLog, sendMessage, attachments = {
     } catch (err) {
       // Refused before it launched (the poller's preflight): nothing ran, the session stands.
       if (err?.launchRefused) throw err;
+      // Refused by a usage limit or a policy block: the session is sound, so it is kept,
+      // and the note below ("send /fresh") would be wrong advice.
+      if (err?.refusal) throw err;
       if (!isSafeToRetryFresh(err)) {
         // Keep the session. It exists and holds the conversation, so the user's
         // NEXT message continues where the crash left off. If the session is
@@ -2153,11 +2521,20 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
     });
     const timeContext = `\n\nCurrent time: ${now.toISOString()} (${localTime})`;
 
-    const channelContext = `${timeContext}\n\nYou are responding in channel: #${channelName}. Only respond to the message in THIS channel. The conversation buffer contains messages from multiple channels — focus only on #${channelName} context. Do NOT respond to or act on messages from other channels.`;
+    const channelGroup = PRIVATE_CHANNELS ? CHANNEL_GROUPS.groupOf(channelId) : null;
+    const channelContext = PRIVATE_CHANNELS
+      ? (channelGroup
+        ? `${timeContext}\n\nYou are responding in channel: #${channelName}. This channel is private, but its memory is shared with every channel in group ${channelGroup}: everything you remember here comes from those channels alone.`
+        : `${timeContext}\n\nYou are responding in channel: #${channelName}. This channel is private: everything you remember here comes from this channel alone.`)
+      : `${timeContext}\n\nYou are responding in channel: #${channelName}. Only respond to the message in THIS channel. The conversation buffer contains messages from multiple channels — focus only on #${channelName} context. Do NOT respond to or act on messages from other channels.`;
 
     // This run's outbox. Per channel, so two concurrent runs cannot claim each
     // other's files (see channelOutbox).
     const runOutbox = channelOutbox(channelId);
+    // The memory this run is given: in private mode, only its own channel's
+    // folder, its view of the bot's records rebuilt from them before it starts.
+    const memScope = memoryScope(channelId, opts);
+    const memory = memoryFor(memScope);
 
     // Harness mechanics, not personality — appended even when BOT_SYSTEM_PROMPT
     // overrides the base prompt, because these are the only ways files move.
@@ -2180,8 +2557,9 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       // at both ends and deliberately cannot catch PROSE about having nothing to
       // say — this is the half of that rule the code cannot enforce.
       "--- Speaking unprompted ---",
+      "A turn that carries a person's message always owes them an answer — even when a background-task notification arrives in the same turn and says no human input was received. That line covers the notification, never the person. \"No response requested\" is never a reply to a person.",
       "A scheduled or background wake-up does NOT owe a reply. When a check finds nothing, send nothing at all — not a status line, not a heartbeat, not a parenthetical explaining the silence. A sentence whose only content is that there is nothing to say IS the noise. Send a message only on a real event: an answer to something asked, a result, a change in state, or a failure.",
-      "Never promise to check back with a sleep or a timer — those die with the session. Book the follow-up with the scheduler in the SAME reply that promises it, and say the concrete fire time.",
+      "A sleep or a timer dies with the session, so never promise one. Do not poll: when you promise to report a change in status, name the step that will cause the change and who owns it (a PR, a card, a deploy, a person) rather than booking checks to watch for it; the change is reported by that step or by whoever owns it, not by you looking again. Book a follow-up with the scheduler only when a person asks for one, or when one concrete later action is due at a known time, and book it in the SAME reply that promises it, with the concrete fire time. One follow-up, never a series. A scheduled check never books another: if you were woken by one, report or stay silent, and book nothing.",
       "--- End speaking unprompted ---",
       // The operator's shared handoff contract, when this bot's own tools carry
       // it (HANDOFF_CONTRACT=tool:…). A reader setting applies to board tasks
@@ -2203,7 +2581,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
     } else {
       // The buffer holds every channel's conversation. A run whose reply lands
       // somewhere else (a Paperclip board) must not see it.
-      const context = opts.noBufferContext ? "" : buildContextPrompt(reqLog);
+      const context = opts.noBufferContext ? "" : buildContextPrompt(reqLog, channelId);
       systemPrompt = context
         ? `${head}${basePrompt}${channelContext}${fileTransferContext}\n\n${context}`
         : `${head}${basePrompt}${channelContext}${fileTransferContext}`;
@@ -2224,7 +2602,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       "--output-format", "stream-json",
       // A run whose reply lands outside Discord gets least privilege, unless
       // its board policy is parity.
-      ...permissionArgs(runKind),
+      ...permissionArgs(runKind, memory.attachments),
       ...skillPackArgs(),
       "--verbose",
       ...(CLAUDE_MAX_TURNS ? ["--max-turns", String(CLAUDE_MAX_TURNS)] : []),
@@ -2248,8 +2626,21 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
     // final here: Codex's shell exclusions come from the same decision, so no
     // variable is kept from commands by a list computed before it was written.
     const seatRun = opts.paperclipRun;
+    // The job-history view is a derived cache: the record lives in the company record's job_runs
+    // table (lib/job-runs.js) and the file skill scripts read is rebuilt from it on every run.
+    // If the read fails the view is replaced by a marker naming why, so skills say "unavailable", not "empty".
+    const jobRows = opts.jobRows ?? null; // read by runClaude, which is async
+    const jobError = opts.jobHistoryError ?? null;
+    if (PRIVATE_CHANNELS) {
+      privateChannels.writeView({ stateDir: STATE_DIR, key: memScope, historyDir: HISTORY_DIR, sessions: Object.fromEntries(channelSessions), jobRows, jobError, groups: CHANNEL_GROUPS });
+    } else {
+      try { privateChannels.writeJobView(STATE_DIR, jobRows, jobError); } catch (e) { log.warn(`job history view not written: ${e.message}`); }
+    }
+    try { privateChannels.writeOwn(memory.schedules, JSON.stringify(scheduleJobsFor(memScope), null, 2) + "\n"); }
+    catch (e) { log.warn(`schedules view not written: ${e.message}`); }
     const built = runEnvFor(!opts.noBufferContext ? "session" : (narrowBoard ? "board" : "parity"), {
-      channelId, runOutbox, tmpDir: boardTmp,
+      channelId, runOutbox, tmpDir: boardTmp, memory, scheduledRun: opts.scheduledRun === true,
+      requestsDir: opts.runId ? join(scheduleRequests.requestsDirFor(memory.schedules), opts.runId) : null,
       seat: seatRun?.runId ? { value: process.env[seatRun.keyEnv], runId: seatRun.runId } : null,
     });
     if (built.problems.length) {
@@ -2271,7 +2662,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         instructions: systemPrompt + codexRuntime.skillsPrompt(packs),
         prompt: finalPrompt,
         releaseDir: RUNTIME.releaseDir,
-        readDirs: [ATTACHMENTS_DIR],
+        readDirs: [memory.attachments],
         filesystem: narrowBoard ? codexRuntime.boardFilesystem({
           cwd: CLAUDE_CWD, denied: boardReadDeniedPaths(), policy: BOARD_POLICY, releaseDir: RUNTIME.releaseDir, tmpDir: boardTmp, expand: expandPath,
         }) : null,
@@ -2308,12 +2699,15 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
 
     const startTime = Date.now();
     // A board attempt runs in a worker of its own that outlives this process
-    // (EM#626, lib/attempts.js): the same binary, arguments, environment and
+    // (lib/attempts.js): the same binary, arguments, environment and
     // folder, its output on disk. A restarted bot follows the same attempt.
     // Every launch of it passes the poller's preflight first (opts.gate).
+    // Confined (lib/confine.js) when BOT_CONFINE=true: the run sees its working
+    // directory, its own memory and outbox, and nothing else of the host.
+    const launch = launchCommand(RUNTIME.bin, safeArgs, { memory, extraWrite: [runOutbox, boardTmp].filter(Boolean) });
     const child = opts.attempt
-      ? attempts.run(opts.attempt, { bin: RUNTIME.bin, args: safeArgs, cwd: CLAUDE_CWD, env: cleanEnv, timeoutMs: CLAUDE_TIMEOUT_MS, ownTmp: boardTmp, gate: opts.gate })
-      : spawn(RUNTIME.bin, safeArgs, {
+      ? attempts.run(opts.attempt, { bin: launch.bin, args: launch.args, cwd: CLAUDE_CWD, env: cleanEnv, timeoutMs: CLAUDE_TIMEOUT_MS, ownTmp: boardTmp, gate: opts.gate })
+      : spawn(launch.bin, launch.args, {
         cwd: CLAUDE_CWD,
         env: cleanEnv,
         stdio: ["ignore", "pipe", "pipe"],
@@ -2336,6 +2730,11 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       writtenFiles,
       sessionId: null,
       resultSubtype: null,
+      // The final result event as it came, and stderr's tail: where a runner
+      // refusal shows (detectRefusal).
+      resultLine: "",
+      resultIsError: false,
+      stderrTail: "",
       progress,
       // A board answer is the card's record: only what follows the last tool
       // call is posted there, whatever REPLY_FINAL_TEXT_ONLY says for chat.
@@ -2362,6 +2761,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
     });
 
     child.stderr.on("data", (data) => {
+      state.stderrTail = (state.stderrTail + data.toString()).slice(-8000);
       reqLog.warn({ stderr: data.toString().trim() }, "Claude stderr");
     });
 
@@ -2405,7 +2805,8 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       // Backward compatibility: a bot whose own context hardcodes the old shared
       // outbox path still works — but only when nothing else is in flight, since
       // that is the only moment a file in the shared root is unambiguously ours.
-      if (activeProcesses.size === 0) {
+      // A confined run cannot see the shared root, so nothing in it is its own.
+      if (activeProcesses.size === 0 && !CONFINE.enabled) {
         for (const p of collectOutboxFiles(startTime, OUTBOX_DIR)) {
           if (!writtenFiles.includes(p)) writtenFiles.push(p);
         }
@@ -2437,15 +2838,30 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         const attachable = [];
         const tooBig = [];
         // Claude can Write the same path twice in one reply — send it once.
+        // A confined run hands back only what it could itself read: the host
+        // reads every other path, so a name in a reply is not authority. The
+        // bytes are read once, here, from the file the check judged.
+        const fence = CONFINE.enabled
+          ? [CLAUDE_CWD, memory.dir || memory.state, runOutbox, boardTmp, ...memory.write, ...(memory.read || []), ...CONFINE.write, ...CONFINE.read]
+          : null;
+        const refused = [];
         for (const f of [...new Set(writtenFiles)]) {
+          if (fence) {
+            const r = readWithin(f, fence, MAX_OUTBOUND_BYTES);
+            if (r.ok) attachable.push({ path: f, file: { attachment: r.data, name: basename(f) } });
+            else if (r.reason === "too large") tooBig.push({ path: f, size: r.size });
+            else if (r.reason !== "ENOENT") refused.push({ path: f, reason: r.reason });
+            continue;
+          }
           let size;
           try { size = statSync(f).size; } catch { continue; }
           if (size > MAX_OUTBOUND_BYTES) tooBig.push({ path: f, size });
-          else attachable.push(f);
+          else attachable.push({ path: f, file: { attachment: f } });
         }
+        if (refused.length) reqLog.warn({ files: refused }, "Not attaching files outside the run's fence");
         if (attachable.length > 0) {
-          sendMessage({ files: attachable.map(f => ({ attachment: f })) });
-          reqLog.info({ files: attachable }, "Attaching files to Discord");
+          sendMessage({ files: attachable.map(a => a.file) });
+          reqLog.info({ files: attachable.map(a => a.path) }, "Attaching files to Discord");
         }
         // Oversized files used to fail inside msg.reply and get logged where the
         // user never sees it — they just got a reply with no file.
@@ -2470,6 +2886,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
           // A session belongs to the runtime that made it; another cannot resume it.
           ...(CODEX ? { runtime: RUNTIME.name } : {}),
           ...(opts.access ? { access: opts.access } : {}),
+          ...(runHome(channelId, opts) ? { home: runHome(channelId, opts) } : {}),
         });
         saveSessions();
         reqLog.info({ sessionId: state.sessionId, code }, "Session stored for resume");
@@ -2509,6 +2926,32 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         failure.sessionStarted = Boolean(state.sessionId);
         failure.toolCalls = state.toolCalls;
         failure.producedText = fullResponse.trim().length > 0;
+        // Out of tokens, over a usage limit, rate-limited: not a failure on the
+        // merits. Read from the run's last word only — the final result event
+        // and stderr — never from what the model wrote.
+        const refusal = child.died || child.neverStarted ? undefined
+          : detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL);
+        if (refusal) {
+          failure.refusal = refusal;
+          reqLog.warn({ code, reason: refusal.reason, resetAt: refusal.resetAtMs ? new Date(refusal.resetAtMs).toISOString() : null }, "Claude refused the run — a usage or rate limit or a policy block, not a failure");
+        }
+        reject(failure);
+        return;
+      }
+
+      // A clean exit can still be a refusal: Claude ends a 429 or a usage limit
+      // on an is_error result and may exit 0. Only a run that gave no answer, or
+      // ended on an error result, is read for one — never a real answer.
+      // A policy block is read whatever the answer text is: Claude ends a blocked turn with prose and exit 0.
+      const seen = detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL);
+      const refusal = seen?.kind === "policy_block" || state.resultIsError || !fullResponse.trim() ? seen : undefined;
+      if (refusal) {
+        const failure = new Error(`Claude refused the run: ${refusal.reason}`);
+        failure.refusal = refusal;
+        failure.sessionStarted = Boolean(state.sessionId);
+        failure.toolCalls = state.toolCalls;
+        failure.producedText = fullResponse.trim().length > 0;
+        reqLog.warn({ code, reason: refusal.reason, resetAt: refusal.resetAtMs ? new Date(refusal.resetAtMs).toISOString() : null }, "Claude refused the run — a usage or rate limit or a policy block, not a failure");
         reject(failure);
         return;
       }
@@ -2546,10 +2989,24 @@ function handleStreamEvent(event, reqLog, sendMessage, state) {
       break;
 
     case "assistant":
+      // A policy refusal is stated on the assistant message itself (stop_reason / stop_details), which the final
+      // result event does not repeat: kept for refusal detection, whatever the answer text is.
+      if (event.message?.stop_reason === "refusal" || event.message?.stop_details?.type === "refusal") {
+        state.refusalEvidence = JSON.stringify({ stop_reason: event.message.stop_reason, stop_details: event.message.stop_details });
+      }
+      // Claude Code's own filler on a resumed, killed turn is not the answer
+      // (lib/non-reply.js isSyntheticMessage).
+      if (isSyntheticMessage(event.message)) {
+        reqLog.info("Dropped a synthetic assistant message from the reply");
+        break;
+      }
       if (event.message?.content) {
         for (const block of event.message.content) {
           if (block.type === "text") {
-            state.setTurnText(state.getTurnText() + block.text);
+            // A Codex agent_message is a whole message: under final-text-only the
+            // latest one replaces earlier commentary, even with no tool call between.
+            if ((REPLY_FINAL_TEXT_ONLY || state.finalTextOnly) && event.message.whole_item) state.setTurnText(block.text.replace(/^\n+/, ""));
+            else state.setTurnText(joinText(state.getTurnText(), block.text));
           } else if (block.type === "tool_use") {
             // Don't flush text on tool calls — wait until Claude is fully done.
             // Flushing here causes "multiple responses" where users see a preamble
@@ -2574,9 +3031,21 @@ function handleStreamEvent(event, reqLog, sendMessage, state) {
       }
       break;
 
+    case "user":
+      // A Stop hook refused the text just written and Claude is about to write it
+      // again. The refused draft is a working note like any text before a tool
+      // call: without this the reader gets the draft and its correction together.
+      if ((REPLY_FINAL_TEXT_ONLY || state.finalTextOnly) && event.hook_feedback?.event === "Stop") {
+        state.setTurnText("");
+        reqLog.info("Dropped a draft a Stop hook refused");
+      }
+      break;
+
     case "result":
       // subtype tells a step-cap stop apart from a real crash — both exit non-zero
       state.resultSubtype = event.subtype;
+      state.resultLine = JSON.stringify(event);
+      state.resultIsError = event.is_error === true;
       reqLog.info(
         { subtype: event.subtype, isError: event.is_error, numTurns: event.num_turns, costUsd: event.cost_usd, durationMs: event.duration_ms, inputTokens: event.total_input_tokens ?? inputTotal(event.usage), cachedInputTokens: event.total_cached_input_tokens ?? event.usage?.cache_read_input_tokens, outputTokens: event.total_output_tokens ?? event.usage?.output_tokens },
         "Claude result summary"
@@ -2628,23 +3097,11 @@ function summarizeBufferLines(lines) {
     timeoutMs: SUMMARIZE_TIMEOUT_MS,
     permissionArgs: permissionArgs("summarizer"),
     runtime: RUNTIME,
+    wrap: summarizerLaunch,
   });
 }
 
 // --- Background summarizer (hourly channel summaries to HISTORY_DIR) ---
-
-function loadCheckpoints() {
-  try {
-    return JSON.parse(readFileSync(CHECKPOINT_FILE, "utf8"));
-  } catch {
-    return {};
-  }
-}
-
-function saveCheckpoints(checkpoints) {
-  mkdirSync(HISTORY_DIR, { recursive: true });
-  writeFileSync(CHECKPOINT_FILE, JSON.stringify(checkpoints, null, 2));
-}
 
 /**
  * Write one summary batch for a channel-day.
@@ -2720,6 +3177,7 @@ function summarizeWithClaude(channelName, date, messages) {
     timeoutMs: SUMMARIZE_TIMEOUT_MS,
     permissionArgs: permissionArgs("summarizer"),
     runtime: RUNTIME,
+    wrap: summarizerLaunch,
   });
 }
 
@@ -2727,13 +3185,30 @@ let summarizing = false;
 
 async function runSummarizer() {
   if (summarizing) return;
-  if (channelsToSummarize().length === 0) return;
   summarizing = true;
+  try {
+    if (SUMMARIZE_SEEN && !(await channelState.loadSeen())) {
+      log.warn("Summarizer cycle skipped: the seen-channels record could not be read");
+      return;
+    }
+    if (channelsToSummarize().length === 0) return;
+    await summarizeCycle();
+  } finally {
+    summarizing = false;
+  }
+}
+
+async function summarizeCycle() {
 
   const sumLog = log.child({ component: "summarizer" });
   sumLog.info({ configured: SUMMARIZE_CHANNELS.length, total: channelsToSummarize().length }, "Summarizer cycle starting");
 
-  const checkpoints = loadCheckpoints();
+  // A checkpoint that cannot be read is not an empty one: the cycle waits, so no channel is summarized twice.
+  if (!(await channelState.loadMarks())) {
+    sumLog.warn("Summarizer cycle skipped: the checkpoints could not be read from the company record");
+    return;
+  }
+  const checkpoints = channelState.marksNow();
   let totalMessages = 0;
   let totalSummaries = 0;
 
@@ -2760,7 +3235,7 @@ async function runSummarizer() {
         const dayMessages = groups[date];
         try {
           const summary = await summarizeWithClaude(channelName, date, dayMessages);
-          writeSummary(channelName, date, dayMessages.length, summary, channelId);
+          writeSummary(channelName, date, dayMessages.length, summary, memoryScope(channelId));
           totalSummaries++;
           sumLog.info({ channel: channelName, date, messages: dayMessages.length }, "Summary saved");
         } catch (err) {
@@ -2769,14 +3244,13 @@ async function runSummarizer() {
       }
 
       checkpoints[channelId] = messages[messages.length - 1].id;
-      saveCheckpoints(checkpoints);
+      if (!(await channelState.setMark(channelId, checkpoints[channelId]))) sumLog.warn({ channelId }, "Checkpoint not saved yet — it stays queued");
     } catch (err) {
       sumLog.error({ channelId, err: err.message }, "Failed to process channel");
     }
   }
 
   sumLog.info({ totalMessages, totalSummaries }, "Summarizer cycle complete");
-  summarizing = false;
 }
 
 if (SUMMARIZE_INTERVAL_MS > 0 && !client) {
@@ -2792,36 +3266,142 @@ if (SUMMARIZE_INTERVAL_MS > 0 && !client) {
 // --- Scheduled jobs ---
 const SCHEDULE_CHECK_MS = envInt("BOT_SCHEDULE_CHECK_MS", 60_000, { min: 1000 }); // scheduler tick
 
-function loadSchedules() {
-  try {
-    return JSON.parse(readFileSync(SCHEDULES_FILE, "utf8"));
-  } catch {
-    return [];
+// In private mode each channel's jobs live in its own folder, the only file a
+// run in that channel can write; a job is taken only from its own channel's file.
+const droppedJobsLogged = new Set();
+const scheduleStore = new ScheduleStore({ bot: BOT_NAME, log, stateDir: STATE_DIR });
+// The scope a job's key belongs to: its channel's folder name in private mode, none otherwise.
+const scheduleScopeOf = (channel) => (PRIVATE_CHANNELS ? privateChannels.scopeName(CHANNEL_GROUPS.scopeOf(channel)) : null);
+// Every scope this bot keeps jobs for: itself, or in private mode each active channel folder.
+function scheduleScopes() {
+  if (!PRIVATE_CHANNELS) return [null];
+  let names = [];
+  try { names = readdirSync(join(STATE_DIR, "channels")); } catch { /* no channels yet */ }
+  return names.filter((n) => /^[A-Za-z0-9._-]{1,120}$/.test(n));
+}
+async function ensureSchedulesLoaded() {
+  for (const scope of scheduleScopes()) {
+    if (scheduleStore.isLoaded(scope)) continue;
+    await scheduleStore.load(scope, { legacyFile: scope == null ? SCHEDULES_FILE : privateChannels.channelPaths(STATE_DIR, scope).schedules });
   }
+  if (scheduleScopes().every((scope) => scheduleStore.isLoaded(scope))) await scheduleStore.closeImport();
+}
+// The jobs one run's view shows: those of its scope.
+function scheduleJobsFor(scope) {
+  const key = PRIVATE_CHANNELS ? privateChannels.scopeName(scope) : null;
+  return scheduleStore.jobs(key).filter((j) => !PRIVATE_CHANNELS || privateChannels.scopeName(CHANNEL_GROUPS.scopeOf(j.channel)) === key);
+}
+function loadSchedules() {
+  const jobs = [];
+  for (const scope of scheduleScopes()) {
+    if (!scheduleStore.isLoaded(scope)) continue;
+    for (const j of scheduleStore.jobs(scope)) {
+      // A job is kept only in its own scope: a run cannot plant one in another scope by naming a channel there.
+      if (PRIVATE_CHANNELS && scheduleScopeOf(j.channel) !== scope) {
+        const k = `${scope}:${j.id}`;
+        if (!droppedJobsLogged.has(k)) {
+          droppedJobsLogged.add(k);
+          log.warn({ scope, id: j?.id, channel: j?.channel }, "Scheduled job ignored: it names a channel other than the one whose list holds it");
+        }
+        continue;
+      }
+      jobs.push(j);
+    }
+  }
+  return jobs;
 }
 
-function saveSchedules(schedules) {
-  writeFileSync(SCHEDULES_FILE, JSON.stringify(schedules, null, 2) + "\n");
+/** Apply one change to a job's scope now, and record it. A scope that never loaded is left as it is. */
+function changeSchedules(scope, op) {
+  try { scheduleStore.mutate(scope, op); } catch (e) { log.warn({ scope }, `Schedules not changed: ${e.message}`); return false; }
+  scheduleStore.flush(scope).catch((e) => log.warn(`Schedules not saved: ${e.message}`));
+  return true;
 }
 
 /**
- * Every write inside a tick re-reads the file first.
+ * A change is an operation on the list, never the whole list written back: the record
+ * is written by compare-and-set and a conflict re-applies the operation to what it
+ * finds, so a job added in the meantime is never lost.
  *
- * A run can CREATE a job while it is running — that is exactly how a self-paced
- * watch re-arms itself — and the scheduler's in-memory array predates that
- * write. Saving the stale array would delete the follow-up the run just
- * scheduled, and the watch would end without anyone noticing it had stopped.
+ * The scheduler's in-memory array predates a run's own writes, so saving it whole
+ * would delete the follow-up the run just scheduled and the watch would end
+ * without anyone noticing it had stopped.
  */
-function removeScheduledJob(id) {
-  saveSchedules(loadSchedules().filter((j) => j.id !== id));
+/**
+ * A run books or removes a job by leaving a request beside its schedules view (lib/schedule-requests.js).
+ * Applied here after the run: each request becomes an operation on the scope's list, recorded
+ * in the company record, and its file is deleted only once the record holds it.
+ */
+const appliedScheduleRequests = new Map(); // file -> { scope, dir, name, dirId }
+const refusedRequestsLogged = new Set();
+async function ingestScheduleRequests() {
+  await ensureSchedulesLoaded();
+  for (const scope of scheduleScopes()) {
+    if (!scheduleStore.isLoaded(scope)) continue;
+    const view = PRIVATE_CHANNELS ? privateChannels.channelPaths(STATE_DIR, scope).schedulesView : SCHEDULES_VIEW;
+    const reqDir = scheduleRequests.requestsDirFor(view);
+    // A request is read only from the folder of a run this bot started; a file anywhere else
+    // (loose in the folder, or in a folder no known run owns) has no known writer and is refused.
+    const requests = [], refused = [];
+    let entries = [];
+    try { entries = readdirSync(reqDir, { withFileTypes: true }); } catch { /* no requests yet */ }
+    for (const e of entries) {
+      const file = join(reqDir, e.name);
+      const origin = e.isDirectory() ? runOrigins.get(e.name) : undefined;
+      if (!origin) { refused.push({ file, problem: "no known run wrote it" }); continue; }
+      const sub = scheduleRequests.readRequests(file);
+      refused.push(...sub.refused);
+      for (const r of sub.requests) requests.push({ ...r, dir: file, dirId: sub.dirId, origin });
+    }
+    for (const d of refused) {
+      if (refusedRequestsLogged.has(d.file)) continue;
+      refusedRequestsLogged.add(d.file);
+      log.warn(d, "Schedule request ignored");
+    }
+    for (const { file, name, request, dir, dirId, origin } of requests) {
+      if (appliedScheduleRequests.has(file)) continue;
+      if (scheduleRequests.bookedByJob(request, origin)) {
+        log.warn({ scope, id: request.job?.id, channel: request.job?.channel }, "Schedule request refused: a scheduled job's run may not book another job");
+        appliedScheduleRequests.set(file, { scope, dir, name, dirId }); // refused for good: its file goes with the rest
+        continue;
+      }
+      if (request.op === "add") {
+        const job = request.job;
+        if (PRIVATE_CHANNELS && scheduleScopeOf(job.channel) !== scope) {
+          log.warn({ scope, id: job.id }, "Schedule request ignored: it names a channel outside this scope");
+          appliedScheduleRequests.set(file, { scope, dir, name, dirId });
+          continue;
+        }
+        changeSchedules(scope, (jobs) => (jobs.some((j) => sameJob(j, job)) ? jobs : [...jobs, job]));
+      } else {
+        // Only a job of this scope is the run's to remove: a foreign row sharing the id stays.
+        changeSchedules(scope, (jobs) => scheduleRequests.withoutOwn(jobs, request.id, (j) => !PRIVATE_CHANNELS || scheduleScopeOf(j.channel) === scope));
+      }
+      appliedScheduleRequests.set(file, { scope, dir, name, dirId });
+    }
+    if (await scheduleStore.flush(scope)) {
+      for (const [file, a] of [...appliedScheduleRequests]) {
+        if (a.scope !== scope) continue;
+        try { scheduleRequests.deleteRequest(a.dir, a.name, a.dirId); }
+        catch (e) { if (e.code !== "ENOENT") log.warn({ file, err: e.message }, "Schedule request file not deleted"); }
+        appliedScheduleRequests.delete(file);
+      }
+    }
+  }
 }
 
-function stampLastRun(id, key) {
-  const current = loadSchedules();
-  const job = current.find((j) => j.id === id);
-  if (!job) return;
-  job._lastRun = key;
-  saveSchedules(current);
+// A job is its id AND its channel. Two channels can hold the same id (a private
+// channel writes its own file, and its ids are its own to choose), so matching
+// on id alone would let one channel's job remove or stamp another's.
+const sameJob = (a, b) => a.id === b.id && String(a.channel ?? "") === String(b.channel ?? "");
+
+function removeScheduledJob(job) {
+  changeSchedules(scheduleScopeOf(job.channel), (jobs) => jobs.filter((j) => !sameJob(j, job)));
+}
+
+function stampLastRun(job, key) {
+  if (!loadSchedules().some((j) => sameJob(j, job))) return;
+  changeSchedules(scheduleScopeOf(job.channel), (jobs) => jobs.map((j) => (sameJob(j, job) ? { ...j, _lastRun: key } : j)));
 }
 
 /**
@@ -2846,11 +3426,10 @@ const WAKE_CARRY_MAX_MS = envInt("BOT_WAKE_CARRY_MAX_MS", SESSION_TIMEOUT_MS, { 
  * second finds nothing and does nothing. Without it, a deploy that finishes
  * exactly on the minute gets reported twice.
  */
-function claimWakeJob(id) {
-  const current = loadSchedules();
-  const job = current.find((j) => j.id === id);
+function claimWakeJob(wanted) {
+  const job = loadSchedules().find((j) => sameJob(j, wanted));
   if (!job) return null;
-  saveSchedules(current.filter((j) => j.id !== id));
+  changeSchedules(scheduleScopeOf(job.channel), (jobs) => jobs.filter((j) => !sameJob(j, wanted)));
   return job;
 }
 
@@ -2931,11 +3510,12 @@ function recordJobExecution(job, startTime, durationMs, success, error) {
     firedAt: new Date().toISOString(),
     durationMs,
     success,
+    // The channel the job ran for: a private channel's view keeps only its own rows.
+    ...(job.channel ? { channel: job.channel } : {}),
     ...(error ? { error } : {}),
   };
-  try {
-    appendFileSync(JOB_HISTORY_FILE, JSON.stringify(record) + "\n");
-  } catch { /* ignore */ }
+  // Fire and forget: recordExecution never rejects, and a slow receiver must not hold the scheduler.
+  jobRuns.recordExecution(record, { log });
 }
 
 function describeCron(cron) {
@@ -3086,7 +3666,7 @@ async function runWakeJob(job, sLog, explicitRelease = null, { detach = false } 
   const due = Date.parse(job.runAt);
   if (!Number.isFinite(due)) {
     sLog.error({ id: job.id, runAt: job.runAt }, "Wake job has an unreadable runAt — removing rather than retrying it every tick");
-    removeScheduledJob(job.id);
+    removeScheduledJob(job);
     return false;
   }
 
@@ -3107,7 +3687,7 @@ async function runWakeJob(job, sLog, explicitRelease = null, { detach = false } 
   // heartbeat noise a quiet scheduler exists to avoid.
   if (job.deadline && Date.now() > Date.parse(job.deadline)) {
     sLog.info({ id: job.id, deadline: job.deadline }, "Wake job passed its deadline before firing, removing");
-    removeScheduledJob(job.id);
+    removeScheduledJob(job);
     return false;
   }
 
@@ -3125,7 +3705,13 @@ async function runWakeJob(job, sLog, explicitRelease = null, { detach = false } 
   // it. Claiming also settles the race between the tick and a signal. Re-arming
   // is the RUN's job — it has the schedule skill and the exact command in its
   // prompt.
-  if (!claimWakeJob(job.id)) return false;
+  if (!claimWakeJob(job)) return false;
+  // The claim is in the company record before the run starts, or the job goes back and waits for the next tick.
+  if (!(await scheduleStore.flush(scheduleScopeOf(job.channel)))) {
+    changeSchedules(scheduleScopeOf(job.channel), (jobs) => (jobs.some((j) => sameJob(j, job)) ? jobs : [...jobs, job]));
+    sLog.warn({ id: job.id }, "Wake job claim not recorded — leaving it queued so the next tick retries");
+    return false;
+  }
   if (release?.kind === "signal") recentSignals.delete(release.name);
 
   const chainStarted = Date.parse(job.chainStartedAt || job.createdAt || job.runAt);
@@ -3148,7 +3734,7 @@ async function runWakeJob(job, sLog, explicitRelease = null, { detach = false } 
       channel.name || job.channel, null,
       // Carrying resumes this channel's conversation; not carrying is the same
       // isolated run a cron job gets.
-      { ephemeral: !carried },
+      { ephemeral: !carried, scheduledRun: true },
     );
     const durationMs = Date.now() - startTime.getTime();
     sLog.info({ id: job.id, durationMs }, "Wake job completed");
@@ -3171,6 +3757,9 @@ async function runScheduledJobs() {
   schedulerRunning = true;
 
   try {
+    await ensureSchedulesLoaded();
+    await scheduleStore.flushAll();
+    await ingestScheduleRequests().catch((e) => log.warn(`Schedule requests not applied: ${e.message}`));
     const schedules = loadSchedules();
     if (!schedules.length) return;
 
@@ -3191,7 +3780,7 @@ async function runScheduledJobs() {
       if (!shouldRunNow(job.cron, job._lastRun, job.tz || BOT_TIMEZONE)) {
         // Only expire jobs that didn't need to run
         if (job.expires && new Date(job.expires) < now) {
-          removeScheduledJob(job.id);
+          removeScheduledJob(job);
           sLog.info({ id: job.id, expires: job.expires, cron: describeCron(job.cron) }, "Scheduled job expired without firing, removing");
         }
         continue;
@@ -3217,7 +3806,7 @@ async function runScheduledJobs() {
       const nk = zonedParts(now, BOT_TIMEZONE);
       const nowKey = `${nk.month}-${nk.day}-${nk.hour}-${nk.min}`;
       job._lastRun = nowKey;
-      stampLastRun(job.id, nowKey);
+      stampLastRun(job, nowKey);
 
       // First Way: validate before executing
       sLog.info({ id: job.id, cron: job.cron, humanTime: describeCron(job.cron), prompt: job.prompt.substring(0, 80) }, "Firing scheduled job");
@@ -3229,7 +3818,9 @@ async function runScheduledJobs() {
       const startTime = new Date();
       try {
         const channelName = channel.name || job.channel;
-        await runClaude(job.prompt, job.channel, jobLog, sendToChannel, {}, channelName, null, { ephemeral: true });
+        // A scheduled post is final text only (interim lines are working notes) and
+        // actionable only: see lib/actionable-only.js.
+        await runClaude(withActionableOnly(job.prompt), job.channel, jobLog, sendToChannel, {}, channelName, null, { ephemeral: true, finalTextOnly: true, scheduledRun: true });
         const durationMs = Date.now() - startTime.getTime();
         sLog.info({ id: job.id, durationMs }, "Scheduled job completed successfully");
         recordJobExecution(job, startTime, durationMs, true);
@@ -3242,7 +3833,7 @@ async function runScheduledJobs() {
 
       // Expire one-time jobs after successful execution
       if (job.expires) {
-        removeScheduledJob(job.id);
+        removeScheduledJob(job);
         sLog.info({ id: job.id }, "One-time job completed, removing");
       }
     }
@@ -3252,10 +3843,11 @@ async function runScheduledJobs() {
 }
 
 // First Way: validate jobs on load — log what's scheduled so misconfigurations are visible immediately
-function validateSchedulesOnStartup() {
+async function validateSchedulesOnStartup() {
+  await ensureSchedulesLoaded();
   const schedules = loadSchedules();
   if (!schedules.length) {
-    log.info({ file: SCHEDULES_FILE }, "Job scheduler enabled (no jobs)");
+    log.info({ configured: scheduleStore.configured, keptIn: scheduleStore.where }, "Job scheduler enabled (no jobs)");
     return;
   }
   for (const job of schedules) {
@@ -3275,9 +3867,9 @@ function validateSchedulesOnStartup() {
     }
     log.info({ id: job.id, fires: describeCron(job.cron), expires: job.expires || "never", prompt: job.prompt.substring(0, 60) }, "Scheduled job loaded");
   }
-  log.info({ file: SCHEDULES_FILE, count: schedules.length }, "Job scheduler enabled");
+  log.info({ count: schedules.length }, "Job scheduler enabled");
 }
-validateSchedulesOnStartup();
+validateSchedulesOnStartup().catch((e) => log.warn(`Schedules not loaded at startup: ${e.message}`));
 
 // Start scheduler check loop
 setInterval(runScheduledJobs, SCHEDULE_CHECK_MS);
@@ -3298,9 +3890,15 @@ if (SURFACES.paperclip) for (const warning of PAPERCLIP_WARNINGS) log.warn(`Pape
 // and how often it looks again at an ask answered as waiting
 // (docs/model-work-triggers.md). A setting that cannot be read turns board
 // pickup off rather than guessing.
-const BOARD_TRIGGERS = { intake: undefined, rewake: 0, problems: [] };
+const BOARD_TRIGGERS = { intake: undefined, rewake: 0, resolveOwn: false, problems: [] };
 try { BOARD_TRIGGERS.intake = parseIntake(process.env.PAPERCLIP_INTAKE); } catch (err) { BOARD_TRIGGERS.problems.push(err.message); }
 try { BOARD_TRIGGERS.rewake = parseRewake(process.env.PAPERCLIP_REWAKE); } catch (err) { BOARD_TRIGGERS.problems.push(err.message); }
+try { BOARD_TRIGGERS.resolveOwn = parseResolveOwn(process.env.PAPERCLIP_RESOLVE_OWN); } catch (err) { BOARD_TRIGGERS.problems.push(err.message); }
+// How a runner refusal (out of tokens, usage limit, 429) looks, and how long the
+// board waits on one that states no reset (lib/refusal.js). Malformed, board
+// pickup is off: a board run must never read a refusal as its answer.
+try { RUNNER_REFUSAL = parseRunnerRefusal(process.env); } catch (err) { BOARD_TRIGGERS.problems.push(err.message); }
+{ const routeProblem = resolveOwnRouteProblem(process.env); if (routeProblem) BOARD_TRIGGERS.problems.push(routeProblem); }
 const BOARD_POLICY_PROBLEMS = [
   ...BOARD_TRIGGERS.problems,
   ...boardPolicyProblems(BOARD_POLICY, boardDeniedPaths(), CLAUDE_CWD),
@@ -3313,8 +3911,27 @@ if (PAPERCLIP_BOARDS.length && PAPERCLIP_CWD_DENIED) {
 } else if (PAPERCLIP_BOARDS.length && BOARD_POLICY_PROBLEMS.length) {
   for (const problem of BOARD_POLICY_PROBLEMS) log.error(`Paperclip connector off — ${problem}`);
 }
+// A command that answers a routine's card in place of a model run
+// (lib/routine-runner.js). Unset, every card gets the model.
+const ROUTINE_RUNNER = parseRoutineRunner(process.env.PAPERCLIP_ROUTINE_RUNNER);
+// A monitoring alert answered by a command in its own thread (lib/alert-runner.js).
+// Same working directory, environment and time limit as the routine runner.
+const ALERT = parseAlertConfig(process.env, parseRoutineRunner);
+if (ALERT.problem) log.error(ALERT.problem);
+if (ALERT.config) log.info({ channels: ALERT.config.channels, webhooks: ALERT.config.webhooks, runner: ALERT.config.command.join(" ") }, "Alert runner on");
+const ALERT_QUEUE = ALERT.config ? createAlertQueue({
+  split: splitMessage, log: log.child({ component: "alerts" }),
+  run: createRoutineRunner({
+    command: ALERT.config.command, cwd: CLAUDE_CWD, timeoutMs: CLAUDE_TIMEOUT_MS, log: log.child({ component: "alerts" }),
+    env: () => {
+      const built = runEnvFor("parity");
+      if (built.problems.length) throw new Error(`Run environment refused — ${built.problems.join("; ")}`);
+      return built.env;
+    },
+  }),
+}) : null;
 if (PAPERCLIP_BOARDS.length && !BOARD_TRIGGERS.problems.length) {
-  log.info({ intake: BOARD_TRIGGERS.intake, rewake: BOARD_TRIGGERS.rewake || "off",
+  log.info({ intake: BOARD_TRIGGERS.intake, rewake: BOARD_TRIGGERS.rewake || "off", routineRunner: ROUTINE_RUNNER ? ROUTINE_RUNNER.join(" ") : "off",
     intakeFrom: process.env.PAPERCLIP_INTAKE ? "PAPERCLIP_INTAKE" : "default",
     rewakeFrom: process.env.PAPERCLIP_REWAKE ? "PAPERCLIP_REWAKE" : "default" }, "Paperclip model-work triggers");
 }
@@ -3328,7 +3945,8 @@ if (SURFACES.paperclipRequired && (PAPERCLIP_CWD_DENIED || BOARD_POLICY_PROBLEMS
   clearReady();
   process.exit(EXIT_CONFIG);
 }
-if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.length) {
+if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.length) (async () => {
+  await openOwnerAsks();
   if (PAPERCLIP_BOARDS.length) {
     const { execution, source, tools, allow, readPaths, writePaths, network } = BOARD_POLICY;
     // On Codex the tool names are not used: the run is the profile in lib/runtime/codex.js.
@@ -3353,7 +3971,8 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
   // A served board that names no configured board leaves every hand-off a direct write; say so.
   if (process.env.PAPERCLIP_ESCALATE_URL && process.env.PAPERCLIP_ESCALATE_BOARD && !escalateBoard(PAPERCLIP_BOARDS))
     log.warn({ board: process.env.PAPERCLIP_ESCALATE_BOARD }, "PAPERCLIP_ESCALATE_BOARD matches no board; hand-offs stay direct writes");
-  for (const board of PAPERCLIP_BOARDS) {
+  // Each board starts on its own, so one board waiting on its state never holds the others back.
+  await Promise.all(PAPERCLIP_BOARDS.map(async (board) => {
     const pLog = log.child({ component: "paperclip", ...(board.id ? { board: board.id } : {}) });
     const { promptChannel, escalation } = board;
     // The first board keeps the names it has always had, so its answered asks
@@ -3362,15 +3981,37 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
     setSurface("board", "not ready", tag);
     const escalate = escalateClientFor(board, { boards: PAPERCLIP_BOARDS });
     if (escalate) pLog.info({ escalateBoard: board.url }, "Paperclip hand-offs on this board go through the shared escalate action");
+    // The poller refuses PAPERCLIP_RESOLVE_OWN with no route; a board that has none is left off, the others run.
+    if (BOARD_TRIGGERS.resolveOwn && !escalate && !escalation.escalateTo) {
+      pLog.error({ board: board.id ?? null }, "PAPERCLIP_RESOLVE_OWN is on, but this board has no escalate action and no escalateTo — its board tasks are off");
+      return;
+    }
+    // The bridge state lives in the company record, sharded by card; the old local file seeds it once.
+    // Until it opens the board stays off rather than forget what was answered; Discord is unaffected.
+    const stateStore = await openStateWithRetry(() => createPaperclipStore({ store: channelState.store, bot: BOT_NAME, name: tag, legacyFile: join(STATE_DIR, `${tag}.json`), log: pLog }), { log: pLog });
     const poller = createPaperclipPoller({
       url: board.url,
       apiKey: board.apiKey,
-      stateFile: join(STATE_DIR, `${tag}.json`),
+      stateStore,
       log: pLog,
       resumeInterrupted: process.env.PAPERCLIP_RESUME_INTERRUPTED === "1",
       intake: BOARD_TRIGGERS.intake,
       rewake: BOARD_TRIGGERS.rewake,
+      refusalBackoffMs: RUNNER_REFUSAL.backoffMinutes * 60_000,
+      policyBlocks: createPolicyBlockCounter({ threshold: RUNNER_REFUSAL.policyBlockThreshold, windowMinutes: RUNNER_REFUSAL.policyBlockWindowMinutes }),
+      resolveOwn: BOARD_TRIGGERS.resolveOwn,
+      // The runner gets what a board run's commands get: the same working
+      // directory, the same environment, the same time limit.
+      routineRunner: ROUTINE_RUNNER ? createRoutineRunner({
+        command: ROUTINE_RUNNER, cwd: CLAUDE_CWD, timeoutMs: CLAUDE_TIMEOUT_MS, log: pLog,
+        env: () => {
+          const built = runEnvFor(BOARD_KIND === "board" ? "board" : "parity");
+          if (built.problems.length) throw new Error(`Run environment refused — ${built.problems.join("; ")}`);
+          return built.env;
+        },
+      }) : null,
       externalWriter,
+      wakeSkip: createWakeSkip({ env: process.env, client: processEscalateClient, log: pLog }),
       // A blocked card held by this bot with an escalation label is worked and
       // left blocked; one it resolves goes back down (escalationReturnTo, else
       // whoever handed it up), one it cannot goes to escalateTo, and a person
@@ -3381,6 +4022,9 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
       escalationAuthority: escalation.authority,
       // The action serves one board: PAPERCLIP_ESCALATE_BOARD's, else the first.
       escalate,
+      // the board operator's yes on a production-grant card records the grant (lib/grant-answer.js); the EM seat only.
+      grant: process.env.PAPERCLIP_GRANT_ANSWERS === "1" ? {} : null,
+      ownerKey: board.id ? null : (ownerKeyEnv().map((n) => process.env[n]).find(Boolean) ?? null),
       contract: board.contract,
       policy: board.policy,
       onEscalate: async ({ task, link, to, ask }) => {
@@ -3392,6 +4036,63 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
         await channel.send({ content: `${escalation.mention ? `${escalation.mention} ` : ""}${task} is escalated to ${to}: ${line}\n${link}`,
           allowedMentions: { parse: ["users"] } });
         pLog.info({ paperclipTask: task, channelId }, "Paperclip escalation — the person was told on Discord");
+      },
+      // A card the seat holds blocked on a decision only the board operator can
+      // make is said on Discord once, as one message that a reply of yes or no
+      // answers (lib/owner-asks.js). The binding is kept in the state folder, so
+      // a re-wake or a restart posts nothing twice.
+      onOwnerAsk: async (ask) => {
+        // Read at call time: the registry may open after this poller is built (a failed first open is retried).
+        // Until it does, nothing is announced and the poller tries again on its next scan.
+        if (!OWNER_ASKS) return false;
+        // Recovery adopts an original announcement before anything is announced, so the two never race into a duplicate send.
+        await ownerAsksRecovery;
+        const channelId = escalation.channel ?? promptChannel;
+        // Who may answer: the person the board pings, else the one allowlisted user. Nobody else.
+        const mentioned = idsIn(escalation.mention);
+        const answerers = mentioned.length ? mentioned : (ALLOWED_USER_IDS.length === 1 ? ALLOWED_USER_IDS : []);
+        if (!answerers.length) pLog.warn({ paperclipTask: ask.cardIdentifier }, "Ask to a person has no one who may answer it on Discord — set PAPERCLIP_ESCALATION_MENTION to their <@id>");
+        const channel = await resolveBridgeChannel(channelId, { paperclipTask: ask.cardIdentifier, ownerAsk: true });
+        if (!channel) return false;
+        const { binding, posted } = await announceAsk({ registry: OWNER_ASKS, ask, board: board.id ?? null, channelId,
+          answerers,
+          scan: (_channelId, fromMs) => botMessagesSince(channel, fromMs),
+          send: (content) => channel.send({ content: `${escalation.mention ? `${escalation.mention} ` : ""}${content}`, allowedMentions: { parse: ["users"] } }) });
+        if (posted) pLog.info({ paperclipTask: ask.cardIdentifier, channelId, messageId: binding.discordMessageId }, "Paperclip ask to a person — announced on Discord");
+        return Boolean(binding.discordMessageId);
+      },
+      // The operator's production-grant cards are his own, so no ask above reaches them: every open one is
+      // said on Discord once, all of a poll's in one message (lib/owner-asks.js announceGrantAsks).
+      onGrantAsks: async (cards) => {
+        if (!OWNER_ASKS) return false;
+        // Recovery adopts an original announcement before anything is announced, so the two never race into a duplicate send.
+        await ownerAsksRecovery;
+        const channelId = escalation.channel ?? promptChannel;
+        const channel = await resolveBridgeChannel(channelId, { paperclipTask: cards[0]?.cardIdentifier, ownerAsk: true });
+        if (!channel) return false;
+        const ok = await announceGrantAsks({ registry: OWNER_ASKS, cards, board: board.id ?? null, channelId,
+          send: (content) => channel.send({ content: `${escalation.mention ? `${escalation.mention} ` : ""}${content}`, allowedMentions: { parse: ["users"] } }) });
+        if (ok) pLog.info({ cards: cards.map((c) => c.cardIdentifier), channelId }, "Production grant cards — announced on Discord");
+        return ok;
+      },
+      // A seat the board stops starting runs for is said on Discord, once per
+      // stretch: polls keep succeeding, so nothing else would (slashbin-ai-team#128).
+      stallCard: process.env.PAPERCLIP_STALL_CARD === "1",
+      stallMinutes: envInt("PAPERCLIP_STALL_MINUTES", 15, { min: 0 }),
+      onSeatStalled: async ({ seat, reason, status, queued, oldestMinutes, cards = [] }) => {
+        // A stall is the platform failing, not a product question: it goes to the
+        // ops channel when one is set, never only the stalled seat's own channel.
+        const channelId = process.env.PAPERCLIP_STALL_CHANNEL || escalation.channel || promptChannel;
+        const channel = await resolveBridgeChannel(channelId, { paperclipSeat: seat, stalled: reason });
+        if (!channel) throw new Error(`no Discord channel to tell (${channelId ?? "none set"})`);
+        const why = reason === "error"
+          ? `the board has it in status ${status}`
+          : `${queued} run${queued === 1 ? "" : "s"} queued, the oldest for ${oldestMinutes} minutes`;
+        // Every card is named, in messages of at most 2000 characters (lib/stall-message.js).
+        // Blocking ones hold a slot the board shows running but this bot is not working.
+        const messages = stallMessages({ mention: escalation.mention ?? "", cards, footer: board.url,
+          head: `Paperclip is not starting ${seat}'s runs: ${why}. Hand-offs to ${seat} wait until it does.` });
+        for (const content of messages) await channel.send({ content, allowedMentions: { parse: ["users"] } });
       },
       // The board's attempts, so a cancel or reassignment stops the worker.
       attempts,
@@ -3406,13 +4107,14 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
           .then(() => reply.text());
       },
     });
+    if (poller.relayOwnerAnswer) OWNER_RELAYS[board.id ?? "default"] = poller.relayOwnerAnswer;
     // Live events wake the seat the moment one of its runs opens; polling stays
     // on as recovery, slower while the socket is live (lib/paperclip-events.js).
     const eventsOn = PAPERCLIP_EVENTS.on && board.events !== false && Boolean(poller.whoami);
     let pump = null;
     const events = eventsOn ? createLiveEvents({
       url: board.url, apiKey: board.apiKey, whoami: poller.whoami, log: pLog, WebSocket,
-      onWake: (reason) => { poller.tick(reason); },
+      onWake: (reason, issueId) => { poller.tick(reason, issueId); },
       onState: (s) => { setEventState(tag, s); pump?.reschedule(); },
     }) : null;
     if (!eventsOn) setEventState(tag, "off");
@@ -3422,8 +4124,8 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
       reconcileMs: envInt("PAPERCLIP_RECONCILE_MS", 60000, { min: 5000 }),
     });
     pLog.info({ url: board.url, promptChannel: promptChannel ?? null, events: eventsOn ? "on" : "off" }, "Paperclip connector on");
-  }
-}
+  }));
+})().catch((err) => log.error({ err: err.message }, "Paperclip boards failed to start"));
 
 // --- Process error handlers ---
 process.on("unhandledRejection", (reason) => {

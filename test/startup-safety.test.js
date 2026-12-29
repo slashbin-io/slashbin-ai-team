@@ -119,7 +119,6 @@ check("a user's schedules live outside the repo, with the rest of the runtime st
   // none of those, and a working tree loses them to `git clean -x` or a
   // re-clone. Gitignored is not safe, only invisible.
   for (const [name, decl] of [["SCHEDULES_FILE", 'join(STATE_DIR, "schedules.json")'],
-                              ["JOB_HISTORY_FILE", 'join(STATE_DIR, "job-history.jsonl")'],
                               ["CHECKPOINT_FILE", 'join(STATE_DIR, ".checkpoints.json")']]) {
     assert.ok(bot.includes(`const ${name} = ${decl}`), `${name} must resolve under the state root`);
   }
@@ -160,7 +159,8 @@ check("a job may pin its own timezone", () => {
 });
 
 check("the schedules path is published so a skill can create jobs", () => {
-  assert.ok(/BOT_SCHEDULES_FILE: SCHEDULES_FILE,/.test(bot),
+  // Published from the run's memory: the bot's file, or in private mode the channel's own.
+  assert.ok(/BOT_SCHEDULES_FILE: memory\.schedules,/.test(bot) && /schedules: SCHEDULES_VIEW,/.test(bot),
     "without this a scheduling skill would have to hardcode the path");
 });
 
@@ -225,7 +225,8 @@ check("seen channels survive a restart", () => {
   // invisible after a restart if that were the only source.
   const fn = /function recordSeenChannel\([\s\S]*?\n}/.exec(bot);
   assert.ok(fn, "recordSeenChannel not found");
-  assert.ok(/writeFileSync\(SEEN_CHANNELS_FILE/.test(fn[0]), "seen channels are not persisted");
+  assert.ok(/channelState\.recordSeen\(/.test(fn[0]), "seen channels are not persisted to the company record");
+  assert.ok(!/writeFileSync/.test(fn[0]), "seen channels must not go back to a local file");
   assert.ok(/join\(STATE_DIR, "seen-channels\.json"\)/.test(bot),
     "the record must live under the state root with the rest of the bot's memory");
 });
@@ -245,9 +246,9 @@ check("attachments are keyed on the ATTACHMENT id, not the message id", () => {
   // A message can carry several files and nothing requires their names to differ.
   // Keyed on messageId, two `report.csv` on one message produced the same path,
   // and the existsSync short-circuit handed back the FIRST file for the second.
-  assert.ok(/join\(ATTACHMENTS_DIR, `\$\{attachment\.id\}-/.test(bot),
+  assert.ok(/join\((ATTACHMENTS_DIR|dir), `\$\{attachment\.id\}-/.test(bot),
     "attachment path must be keyed on attachment.id");
-  assert.ok(!/join\(ATTACHMENTS_DIR, `\$\{messageId\}-/.test(bot),
+  assert.ok(!/join\((ATTACHMENTS_DIR|dir), `\$\{messageId\}-/.test(bot),
     "still keyed on messageId — two same-named files on one message collide");
 });
 
@@ -295,7 +296,8 @@ check("there is exactly ONE summarization implementation", () => {
   assert.ok(!/spawn\((CLAUDE_BIN|RUNTIME\.bin)/.test(sum), "summarize.js still spawns Claude itself");
   // bot.js keeps exactly one spawn — the agent, on whichever runtime is set.
   // Summarization is not it.
-  assert.strictEqual((bot.match(/spawn\((CLAUDE_BIN|RUNTIME\.bin)/g) || []).length, 1,
+  // (Started through launchCommand, which confines it when BOT_CONFINE=true.)
+  assert.strictEqual((bot.match(/spawn\((CLAUDE_BIN|RUNTIME\.bin|launch\.bin)/g) || []).length, 1,
     "bot.js should spawn Claude once (the agent); summarization goes through the module");
 
   for (const f of [bot, sum]) {
@@ -379,7 +381,7 @@ check("bypass keeps BOT_PERMISSION_DENY", () => {
   const fn = /function permissionArgs[\s\S]*?\n}/.exec(bot)[0];
   const bypass = /if \(PERMISSION_MODE === "bypass"\) \{[\s\S]*?\n  \}/.exec(fn);
   assert.ok(bypass, "bypass branch not found");
-  assert.ok(/PERMISSION_DENY \? \["--disallowedTools", PERMISSION_DENY\]/.test(bypass[0]),
+  assert.ok(/const deny = \[PERMISSION_DENY, /.test(fn) && /deny\.length \? \["--disallowedTools", \.\.\.deny\]/.test(bypass[0]),
     "the bypass branch drops the deny list");
 });
 
@@ -429,7 +431,7 @@ check("restricted sessions deny what is not pre-approved, so MCP tools are gated
   const guarded = /function permissionArgs[\s\S]*?\n}/.exec(bot)[0];
   assert.ok((guarded.match(/"dontAsk"/g) || []).length >= 1,
     "the restricted session path must run in dontAsk");
-  assert.ok(/"--allowedTools", attachmentReadRule\(ATTACHMENTS_DIR\),\s*\.\.\.\(PERMISSION_ALLOW \? \[PERMISSION_ALLOW\]/.test(guarded),
+  assert.ok(/"--allowedTools", attachmentReadRule\(attachmentsDir\),\s*\.\.\.\(PERMISSION_ALLOW \? \[PERMISSION_ALLOW\]/.test(guarded),
     "BOT_PERMISSION_ALLOW must reach --allowedTools, after the uploads-folder rule");
   assert.ok(!/"--allowedTools"/.test(bot.replace(guarded, "")),
     "--allowedTools outside permissionArgs() restricts nothing without dontAsk");

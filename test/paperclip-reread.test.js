@@ -74,7 +74,7 @@ function board(tasks) {
     }
     const rec = path.match(/^\/issues\/([^/]+)\/recovery-actions\/resolve$/);
     if (rec && init.method === "POST") {
-      // The evidence path (EM#609): the settled action, a verified outcome, the card back to todo.
+      // The evidence path: the settled action, a verified outcome, the card back to todo.
       const body = JSON.parse(init.body), runId = init.headers["x-paperclip-run-id"];
       const hold = state.holds?.get(rec[1]);
       if (!hold || body.actionId !== hold || body.outcome !== "restored" || body.sourceIssueStatus !== "todo" || !body.executionReconciliation) return { ok: false, status: 404, text: async () => JSON.stringify({ error: "Active recovery action not found" }) };
@@ -942,6 +942,30 @@ const wake = (b, id) => {
     assert.ok(patches.every((p) => !ROUTES({ body: p })), `a routing PATCH went out: ${JSON.stringify(patches)}`);
     keptOnT2(b, "R30", "todo");
   });
+  // A routine's run card: the seat's other run (an interactive session that ran the
+  // same routine) posts the result there while the card's own run works. That is
+  // output, not a decision: the done close goes through. On any other card it is a change.
+  const routineDone = (originKind, more = (x) => x) => async () => {
+    const b = ordinary(originKind ? { originKind } : {});
+    const { answer } = model(b, [(x) => {
+      const c = x.say("t-1", BOT_SEAT, "Completed the routine."); c.createdByRunId = "r0"; x.activity.get("t-1")[0].runId = "r0";
+      x.activity.get("t-1").unshift({ action: "issue.cross_issue_influence_observed", createdAt: x.now(), ...BOT_SEAT, runId: "r0", details: {} });
+      more(x);
+      return `Done.\n${OUTCOME_MARK} done`;
+    }]);
+    await poller(b, answer, { stateFile: stateFileOf() }).tick();
+    return b;
+  };
+  await check("routine card: the seat's other run comments while the answer is made: a done answer still closes it", async () => {
+    assert.strictEqual((await routineDone("routine_execution")()).issues.get("t-1").status, "done");
+  });
+  await check("routine card: a person edits it as well: nothing routed", async () => {
+    const b = await routineDone("routine_execution", (x) => x.edit("t-1", PERSON, "title", "Changed"))();
+    assert.notStrictEqual(b.issues.get("t-1").status, "done", JSON.stringify(b.writes));
+  });
+  await check("ordinary card: the seat's other run comments while the answer is made: still a change, not closed", async () => {
+    assert.notStrictEqual((await routineDone(null)()).issues.get("t-1").status, "done");
+  });
   // R16: a label added while an answer ending `review` is made: no review routing.
   await check("R16: a label added while a review answer is made: no in_review write, no reviewer named", async () => {
     const b = ordinary();
@@ -1251,16 +1275,36 @@ const wake = (b, id) => {
       return [start, i];
     };
     const gate = body("routeGate");
-    const sayAt = src.match(/const say = \(([^)]*)\) => api\("PATCH", [^,]+, \{ comment(: [a-z]+)? \}, [a-zA-Z]+\);/);
+    // say() writes what is said and nothing else: a comment, or — a run that
+    // ends with nothing new (SLA-2088) — the quiet mark, the card's own value.
+    const sayAt = src.match(/const say = \(([^)]*)\) => api\("PATCH", [^,]+, withSaid\(\{\}, comment\), [a-zA-Z]+\);/);
     assert.ok(sayAt, "say() is not a comment-only PATCH");
+    const { QUIET_MARK } = require("../lib/paperclip");
+    assert.strictEqual(QUIET_MARK, "requestDepth", "the quiet mark is no longer the card's request depth");
+    const said = src.match(/const withSaid = [^\n]+\n[^\n]+\n/)?.[0] ?? "";
+    assert.ok(/\[QUIET_MARK\]/.test(said) && /comment: text/.test(said) && !/status|assignee|blocked/.test(said), `withSaid() adds more than what is said: ${said}`);
     const inGate = (i) => i > gate[0] && i < gate[1];
+    // relayOwnerAnswer is the one other writer: it records a person's Discord
+    // answer on a card with no run and no snapshot to gate against (nothing is
+    // being worked), and only moves a card the person's own answer is about.
+    const relay = body("relayOwnerAnswer");
+    const inRelay = (i) => i > relay[0] && i < relay[1];
     const patches = [...src.matchAll(/api\("PATCH"/g)].map((m) => m.index);
-    const stray = patches.filter((i) => !inGate(i) && i !== sayAt.index + sayAt[0].indexOf('api("PATCH"'));
+    const stray = patches.filter((i) => !inGate(i) && !inRelay(i) && i !== sayAt.index + sayAt[0].indexOf('api("PATCH"'));
     assert.deepStrictEqual(stray.map((i) => src.slice(i, i + 80)), [], "a PATCH outside routeGate and say()");
     assert.strictEqual(patches.filter(inGate).length, 1, "routeGate makes more than one kind of PATCH");
     const escalates = [...src.matchAll(/\bescalateClient\(/g)].map((m) => m.index);
     assert.ok(escalates.length >= 1 && escalates.every(inGate), "process.escalate called outside routeGate");
-    const posts = [...src.matchAll(/api\("POST", `([^`]+)`/g)].map((m) => m[1]);
+    // The one other POST is openStallCard's: it creates a NEW card for the
+    // escalation target when the seat stalls. It routes nothing — no existing
+    // card is read, moved or written — so it has no snapshot to gate against.
+    // It is allowed by this path and from inside that function only.
+    const stall = body("openStallCard");
+    const inStall = (i) => i > stall[0] && i < stall[1];
+    const postAt = [...src.matchAll(/api\("POST", `([^`]+)`/g)].map((m) => ({ path: m[1], at: m.index }));
+    const creates = postAt.filter((p) => p.path === "/companies/${me.companyId}/issues");
+    assert.ok(creates.length === 1 && inStall(creates[0].at), "a card create outside openStallCard, or more than one");
+    const posts = postAt.filter((p) => !creates.includes(p)).map((p) => p.path);
     assert.ok(posts.every((p) => /\/comments$|\/wakeup$|\/recovery-actions\/resolve$/.test(p)), `a POST that is not a comment, a wake or a reconciliation: ${posts}`);
   });
 
@@ -1357,7 +1401,7 @@ const wake = (b, id) => {
     // waitKept: the refusal set, then saved, before anything is returned.
     const [wa, wb] = body(src.indexOf("function waitKept("));
     const wk = src.slice(wa, wb);
-    const set = wk.indexOf("depsRefused.set("), save = wk.indexOf("saveState(stateFile, state)"), ret = wk.indexOf("return ");
+    const set = wk.indexOf("depsRefused.set("), save = wk.indexOf("saveState(stateStore, state)"), ret = wk.indexOf("return ");
     assert.ok(set >= 0 && save > set && ret > save, "waitKept does not save the refusal before returning the write");
     // routeGate: every write of the kept wait comes after waitKept(.
     const [ga, gb] = body(src.indexOf("async function routeGate("));

@@ -84,7 +84,7 @@ check("restricted sessions pass the rule, ahead of BOT_PERMISSION_ALLOW", () => 
   // with no rule and succeeds with this one, alone or after another allow entry.
   const bot = readFileSync(join(__dirname, "..", "bot.js"), "utf8");
   const fn = bot.slice(bot.indexOf("function permissionArgs("), bot.indexOf("function settingsArgs("));
-  assert.match(fn, /"--allowedTools", attachmentReadRule\(ATTACHMENTS_DIR\)/);
+  assert.match(fn, /"--allowedTools", attachmentReadRule\(attachmentsDir\)/);
   assert.match(fn, /PERMISSION_ALLOW \? \[PERMISSION_ALLOW\]/);
   const bypass = fn.slice(fn.indexOf('if (PERMISSION_MODE === "bypass")'), fn.indexOf('"--tools", ALLOWED_TOOLS'));
   assert.ok(bypass.length > 0 && !bypass.includes("attachmentReadRule"), "bypass argv must stay the historical one");
@@ -233,7 +233,7 @@ check("recall finds nothing private with a board run's environment", () => {
   writeFileSync(join(root, "sessions.json"), "{}");
   const discordEnv = { ...process.env, BOT_BUFFER_FILE: join(root, "buffer.txt"), BOT_SUMMARIES_DIR: summaries,
     BOT_ATTACHMENTS_DIR: attachments, BOT_SESSIONS_FILE: join(root, "sessions.json"),
-    BOT_JOB_HISTORY_FILE: join(root, "job-history.jsonl"), BOT_SCHEDULES_FILE: join(root, "schedules.json") };
+    BOT_SCHEDULES_FILE: join(root, "schedules.json") };
   const recall = (env) => spawnSync(process.execPath, [join(__dirname, "..", "skill-pack", "bin", "recall.mjs"), secret],
     { env, encoding: "utf8" }).stdout;
   const discord = recall(discordEnv);
@@ -262,9 +262,14 @@ check("a board run drops every memory variable and denies the path each one name
   // so a new store published to Discord runs cannot be left open to board runs.
   const paths = src.match(/function privateMemoryPaths\(\) \{\s*return \[([^\]]+)\]/)[1].split(",").map((x) => x.trim());
   assert.deepStrictEqual(paths, PRIVATE_MEMORY_ENV.map((name) => {
-    const m = src.match(new RegExp(`\\b${name}: (\\w+),`));
+    const m = src.match(new RegExp(`\\b${name}: (memory\\.)?(\\w+),`));
     assert.ok(m, `${name} is no longer published — update PRIVATE_MEMORY_ENV`);
-    return m[1];
+    if (!m[1]) return m[2];
+    // Published from memoryFor(): the shared (non-private) branch names the path.
+    const shared = src.match(/function memoryFor\(scope\) \{\s*if \(!PRIVATE_CHANNELS\) \{\s*return \{([^}]+)\}/)[1];
+    const f = shared.match(new RegExp(`\\b${m[2]}: (\\w+)`));
+    assert.ok(f, `memoryFor() no longer names ${m[2]}`);
+    return f[1];
   }));
   // Published by the harness, and still withheld from a board run by the builder.
   const published = Object.fromEntries(PRIVATE_MEMORY_ENV.map((name) => [name, `/state/${name}`]));
@@ -288,7 +293,7 @@ check("a board run drops every memory variable and denies the path each one name
   // Second passes on 0f2539f and 1bf0c97: with the default CLAUDE_CWD a board
   // run's Read tool sat next to the bot's .env and every instance's log. The
   // harness folder (and the folder dotenv reads from) is denied whole.
-  assert.match(denied, /return \[\.\.\.privateMemoryPaths\(\), STATE_DIR, OUTBOX_DIR, \.\.\.new Set\(\[__dirname, process\.cwd\(\)\]\)\];/,
+  assert.match(denied, /return \[\.\.\.privateMemoryPaths\(\), STATE_DIR, OUTBOX_DIR, \.\.\.\(RECORD_DIR \? \[RECORD_DIR\] : \[\]\), \.\.\.new Set\(\[__dirname, process\.cwd\(\)\]\)\];/,
     "the outbox, state folder or harness folder is readable to a board run");
   assert.match(src, /noBufferContext: true/, "the Paperclip run no longer marks itself as a board run");
 });
@@ -298,7 +303,7 @@ check("a board run is least privilege in every mode — never bypass", () => {
   // own transcripts of Discord conversations, and any other bot's files on the
   // host. No list of private paths covers that; least privilege does.
   const src = readFileSync(join(__dirname, "..", "bot.js"), "utf8");
-  assert.match(src, /\.\.\.permissionArgs\(runKind\)/, "the board run no longer takes the board branch");
+  assert.match(src, /\.\.\.permissionArgs\(runKind, memory\.attachments\)/, "the board run no longer takes the board branch");
   assert.match(src, /const runKind = opts\.noBufferContext \? BOARD_KIND : "session";/, "a Paperclip run no longer resolves its kind from the board policy");
   assert.match(src, /const BOARD_KIND = boardRunKind\(BOARD_POLICY\);/);
   assert.strictEqual(boardRunKind(resolveBoardPolicy({})), "board", "the default board run is no longer least privilege");
@@ -699,7 +704,7 @@ check("a parity run withholds only the Discord and Paperclip credentials, and st
   // The Paperclip connector keys are withheld from every run, Discord's
   // included; a Codex MCP server that names one gets it back, and the model's
   // commands are kept from it (shellExclude) — all in the one builder.
-  assert.match(src, /connectorKeys: \[\.\.\.boardKeyEnvs\(process\.env\), \.\.\.escalateBearer\(\)\],/);
+  assert.match(src, /connectorKeys: \[\.\.\.boardKeyEnvs\(process\.env\), \.\.\.escalateBearer\(\), \.\.\.wakeSkipBearer\(\), \.\.\.ownerKeyEnv\(\)\],/);
   const served = build({ runtime: "codex", env: { PAPERCLIP_API_KEY: "connector-key" }, mcpEnv: { PAPERCLIP_API_KEY: "connector-key" }, connectorKeys: ["PAPERCLIP_API_KEY"] });
   assert.strictEqual(served.env.PAPERCLIP_API_KEY, "connector-key", "a Codex MCP server loses the connector key its config names");
   assert.ok(served.shellExclude.includes("PAPERCLIP_API_KEY"), "a bypass Codex session's commands can read the connector key");
@@ -710,13 +715,13 @@ check("a parity run withholds only the Discord and Paperclip credentials, and st
 
 console.log("\nRun environment — BOT_RUN_ENV, one policy for inheritance and shell exclusions");
 
-// Hank's policy settings beside a Doppler shell's credentials: the shape that
+// An operator's policy settings beside a Doppler shell's credentials: the shape that
 // turned the mail and calendar gates off when a list dropped everything
 // unlisted (PR #91 review, S1).
 const POLICY = {
   BOT_MAIL_ALLOWED_RECIPIENTS: "owner@example.com", BOT_MAIL_SUBJECT_PREFIX: "Bot:",
   BOT_CALENDAR_NO_ATTENDEES: "true", BOT_CALENDAR_OWN_EVENTS: "true", BOT_CALENDAR_TITLE_PREFIX: "Bot:",
-  BOT_LAND_PATHS: "notes/**", BOT_NAME: "hank", BOT_TIMEZONE: "UTC", BOT_MAX_WAKE_ATTEMPTS: "3", BOT_MAX_SCHEDULED_JOBS: "5",
+  BOT_LAND_PATHS: "notes/**", BOT_NAME: "acme", BOT_TIMEZONE: "UTC", BOT_MAX_WAKE_ATTEMPTS: "3", BOT_MAX_SCHEDULED_JOBS: "5",
   WS_PORT: "9899", RECENT_CONTEXT_MAX_CHARS: "1000",
   GIT_AUTHOR_NAME: "bot", GIT_AUTHOR_EMAIL: "bot@example.com", GIT_COMMITTER_NAME: "bot", GIT_COMMITTER_EMAIL: "bot@example.com",
 };
@@ -744,6 +749,15 @@ check("unset passes the whole environment on, as before, and withholds nothing e
   const env = { PATH: "/bin", EM_GITHUB_TOKEN: "x" };
   for (const spec of [undefined, "", " "]) {
     assert.deepStrictEqual(underList(env, spec), { inherit: env, shellExclude: [], problems: [] });
+  }
+});
+
+check("the harness's own NODE_ENV reaches no run, listed or not", () => {
+  const env = { PATH: "/bin", NODE_ENV: "production" };
+  for (const spec of [undefined, "NODE_ENV", "NOVA_BEARER"]) {
+    const p = underList({ ...env, NOVA_BEARER: "nova-bearer-value" }, spec);
+    assert.ok(!("NODE_ENV" in p.inherit), `NODE_ENV reached a run under ${spec}`);
+    assert.strictEqual(p.inherit.PATH, "/bin");
   }
 });
 
@@ -1024,7 +1038,7 @@ check("every configured board's key is scrubbed from a run, whatever BOT_SURFACE
   const { botSurfaces } = require("../lib/surfaces");
   const bot = readFileSync(join(__dirname, "..", "bot.js"), "utf8");
   // bot.js hands the builder every configured board's key, not the listeners that came on.
-  assert.match(bot, /connectorKeys: \[\.\.\.boardKeyEnvs\(process\.env\), \.\.\.escalateBearer\(\)\],/);
+  assert.match(bot, /connectorKeys: \[\.\.\.boardKeyEnvs\(process\.env\), \.\.\.escalateBearer\(\), \.\.\.wakeSkipBearer\(\), \.\.\.ownerKeyEnv\(\)\],/);
   const extra = JSON.stringify([
     { id: "acme", url: "https://acme.example.com", keyEnv: "ACME_BOARD_KEY" },
     { id: "Broken Id", url: "https://other.example.com", keyEnv: "OTHER_BOARD_KEY" },   // off: a broken entry

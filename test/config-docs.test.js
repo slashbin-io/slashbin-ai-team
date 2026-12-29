@@ -73,6 +73,8 @@ const EXEMPT = new Set([
   "X",                                     // appears only in envInt()'s own doc comment
   "CLAUDE_PLUGIN_ROOT",                    // set by the CLI for a plugin's hooks
   "TMPDIR",                                // a board attempt's own temp folder, set by the bot for its worker
+  "XDG_STATE_HOME",                        // the desktop standard's; the base of BOT_RECORD_DIR's default
+  "PATH",                                  // the OS's; read to find the agent binary a confined run starts
 ]);
 
 // Variables the harness PUBLISHES to skills, rather than settings an operator
@@ -80,7 +82,7 @@ const EXEMPT = new Set([
 // documenting them as settings would invite people to set values the harness
 // overwrites on every run. Asserted separately below.
 const PUBLISHED = ["BOT_SUMMARIES_DIR", "BOT_BUFFER_FILE", "BOT_SESSIONS_FILE",
-                   "BOT_JOB_HISTORY_FILE", "BOT_SCHEDULES_FILE", "BOT_CHANNEL_ID"];
+                   "BOT_SCHEDULES_FILE", "BOT_CHANNEL_ID", "BOT_SCHEDULED_RUN", "BOT_SCHEDULE_REQUESTS_DIR"];
 for (const v of PUBLISHED) EXEMPT.add(v);
 
 let pass = 0, fail = 0;

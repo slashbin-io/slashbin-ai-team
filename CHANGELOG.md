@@ -5,7 +5,7 @@
 ## Contents
 
 - [[Unreleased]](#unreleased)
-- [[3.0.0] — 2026-10-19](#300--2026-10-19)
+- [[3.0.0] — 2026-12-29](#300--2026-12-29)
 - [[2.9.0] — 2026-10-14](#290--2026-10-14)
 - [[2.8.0] — 2026-10-09](#280--2026-10-09)
 - [[2.7.0] — 2026-10-08](#270--2026-10-08)
@@ -28,11 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-12-29
+
+Upgrading from 2.8: read [UPGRADING.md](UPGRADING.md#28x--300) first.
+
 ### Fixed
 - **A draft a `Stop` hook refused is no longer posted** (`handleStreamEvent`, with `REPLY_FINAL_TEXT_ONLY` on, and in every card answer). The reader got the refused draft and its correction in one message
 - **A chat message refused by a usage limit is answered in plain words** (`refusalReply`, `lib/refusal.js`). The reply was `Error: Claude exited with code 1`, and on a resumed session it added that work had started and to send `/fresh`; both read as a crash. It now says the limit was reached and when it lifts. The session is kept.
 
 ### Added
+- **A `bypass` bot with no confinement says at start that its commands can change its own schedules and checkpoints**, and that `BOT_CONFINE=true` prevents it. It is not refused: 2.8 had the same exposure.
 - **A production grant that failed to record says so on the card** (`lib/grant-answer.js`). When recording the operator's yes fails, one note goes where he wrote it (his yes is not recorded, the error, retried every poll, how to grant by hand), marked so it posts once per comment; the origin card no longer answers it with the held note.
 - **A routine's card can be answered by a command, with no model run** (`PAPERCLIP_ROUTINE_RUNNER`, `lib/routine-runner.js`). A card a routine opened, with no comment on it yet, is handed to the command first: exit 0 and its output is the card's answer, exit 3 and the model is started, anything else is logged and the model is started. Unset, nothing changes. A routine whose card only says "run this job and post the result" cost a full model session each time it fired.
 - **Confinement** (`BOT_CONFINE=true`, `lib/confine.js`): every agent process a bot starts runs inside bubblewrap, seeing only its working directory, its own memory and a home of its own. Holds for the agent's file tools as well as its shell. A host without bubblewrap refuses the bot rather than running it open.
@@ -41,8 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Channel groups** (`BOT_CHANNEL_GROUPS`, `channelGroups` in `lib/private-channels.js`): with private channels, named channels share one memory scope (`group_<name>`): one buffer, one set of summaries and scheduled jobs, one confined folder. `memoryScope` is now the only place a channel becomes a scope. Summaries are stamped with the scope. Unset, every channel is its own scope, as before.
 
 ### Changed
-- **The schedules list lives in the company record's keyed state, not in a local file** (`lib/schedule-store.js`, `lib/schedule-requests.js`, `scripts/import-schedules.mjs`). One key per bot (`schedules/<bot>`), or per channel folder in private mode. The bot is the only writer and saves with compare-and-set: on a version conflict it re-reads and re-applies its change, so nothing is overwritten blindly. A run books or removes a job by leaving a request that the bot applies when the reply ends (a run holds no write credential). Needs `COMPANY_RECORD_BASE_URL`, `COMPANY_RECORD_READ_TOKEN` and `SLASHBIN_STATE_SIGNING_KEY__TEAM_BOT`. Move an existing file in once with `node scripts/import-schedules.mjs`; it prints `exists` for a key already there. `saveChannelSchedules` is gone.
-- **The summarizer's seen channels and checkpoints live in the company record's keyed state, not in local files** (`lib/keyed-doc.js`, `lib/channel-state.js`). Keys `state/<bot>/seen-channels` and `state/<bot>/checkpoints`, same client, signing key and compare-and-set as the schedules list. The bot and `summarize.js` now share one checkpoint, and a checkpoint only moves forward. When the record cannot be read the summarizer skips that cycle instead of reading it as empty and re-summarizing days that already have summaries. An existing `seen-channels.json` / `.checkpoints.json` is read once to seed the record. `summarize.js` run by hand needs the bot's record environment.
+- **No company record is needed** (`lib/local-record.js`). An install that sets none of the three record settings keeps its schedules, seen channels, checkpoints and board state on its own machine, with the same compare-and-set. They are kept in `BOT_RECORD_DIR` (default `~/.local/state/slashbin-ai-team/<state root name>-<hash>`), never inside a folder an agent run can write: the bot refuses to start there, and a run's edit tools are denied it. An unconfined run with a shell can still write anything the host user can; `BOT_CONFINE=true` is the fence for that. The `schedules.json` an older version kept is imported once at the first start and not read again; a damaged one, or one that is not a list of jobs, is refused, not read as empty. **Upgrading bots that share one state folder:** each bot now has its own list and each imports the shared file, so remove from each bot the jobs that are not its own. Setting only some of the three is refused.
+- **The schedules list lives in the company record's keyed state, not in a local file** (`lib/schedule-store.js`, `lib/schedule-requests.js`, `scripts/import-schedules.mjs`). One key per bot (`schedules/<bot>`), or per channel folder in private mode. The bot is the only writer and saves with compare-and-set: on a version conflict it re-reads and re-applies its change, so nothing is overwritten blindly. A run books or removes a job by leaving a request that the bot applies when the reply ends (a run holds no write credential). Used when `COMPANY_RECORD_BASE_URL`, `COMPANY_RECORD_READ_TOKEN` and `SLASHBIN_STATE_SIGNING_KEY__TEAM_BOT` are all set; without them see "No company record is needed" above. Move an existing file in once with `node scripts/import-schedules.mjs`; it prints `exists` for a key already there. `saveChannelSchedules` is gone.
+- **The summarizer's seen channels and checkpoints live in the company record's keyed state, not in local files** (`lib/keyed-doc.js`, `lib/channel-state.js`). Keys `state/<bot>/seen-channels` and `state/<bot>/checkpoints`, same client, signing key and compare-and-set as the schedules list. The bot and `summarize.js` now share one checkpoint, and a checkpoint only moves forward. When the record cannot be read the summarizer skips that cycle instead of reading it as empty and re-summarizing days that already have summaries. An existing `seen-channels.json` / `.checkpoints.json` is read once to seed the record. `summarize.js` run by hand needs the same record settings and `BOT_STATE_DIR` as the bot.
 
 - **A Paperclip routine's card no longer waits behind a long card.** Board
   cards are still worked one at a time, and the poll timer no longer waits for
@@ -50,8 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read with the board's own filter) are worked in a lane of their own, up to two
   at once, picked up on the next poll whatever the serial lane is doing. A card
   is held while a handler has it, so no card is handled twice. A daily
-  routine's 8:00 card was 25 minutes late behind a decomposition card
-  (xrgarcia/slashbin-engineering-manager#453).
+  routine's 8:00 card was 25 minutes late behind a decomposition card.
 
 ### Added
 
@@ -192,8 +197,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An escalation blocked on several tasks resumes only when every one it
   named reads done, including one the board does not have and one that was
   already done when it answered and reopened since, across restarts.
-
-## [3.0.0] — 2026-10-19
 
 ### Changed
 

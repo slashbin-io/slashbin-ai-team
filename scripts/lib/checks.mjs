@@ -348,6 +348,17 @@ export function render(results) {
 const require_ = createRequire(import.meta.url);
 const { botSurfaces } = require_("../../lib/surfaces.js");
 
+/** The bot's start refusal on where it keeps its records, on the folders an install names; null when the company record holds them. */
+export function checkRecordDir(stateDir, historyDir, claudeCwd, harnessDir, env = process.env) {
+  if (!require_("../../lib/schedule-store.js").keepsLocal(env)) return null;
+  const { recordDir, recordProblem } = require_("../../lib/local-record.js");
+  const history = resolve(harnessDir, historyDir || ".bot-history");
+  const root = stateDir ? resolve(harnessDir, stateDir) : history;
+  const dir = recordDir(root, env);
+  const problem = recordProblem(dir, [claudeCwd, root, history]);
+  return problem ? bad("Record folder", `the bot refuses to start: ${problem}`, "Set BOT_RECORD_DIR to a folder no agent run can write.") : ok("Record folder", dir);
+}
+
 /**
  * A schedule firing faster than the session idle timeout.
  *
@@ -359,19 +370,20 @@ const { botSurfaces } = require_("../../lib/surfaces.js");
  * it stays a check because on any earlier version it IS one, and because a job
  * tighter than its own runtime overlaps itself regardless of version.
  */
-export function checkScheduleCadence(stateDir, historyDir, harnessDir, sessionTimeoutMs) {
+export function checkScheduleCadence(stateDir, historyDir, harnessDir, sessionTimeoutMs, botName = "bot", env = process.env) {
   const { jobsTighterThanTimeout } = require_("../../lib/cron-cadence.js");
+  const { keptSchedules, recordDir } = require_("../../lib/local-record.js");
   const root = resolve(stateDir || historyDir || join(harnessDir, ".bot-history"));
-  const file = join(root, "schedules.json");
-  // The list lives in the company record now; a leftover local file is the pre-import copy, still checked when present.
-  if (!existsSync(file)) return ok("Scheduled jobs", "kept in the company record (cadence is not checked from here)");
+  // The list this bot keeps on this machine, else the file an older version left, which is checked until it is imported.
+  const kept = keptSchedules(recordDir(root, env), botName);
+  const file = kept?.file ?? join(root, "schedules.json");
+  if (!kept && !existsSync(file)) return ok("Scheduled jobs", "none on this machine (a list in the company record is not checked from here)");
 
-  let jobs;
-  try {
-    jobs = JSON.parse(readFileSync(file, "utf8"));
-  } catch (e) {
-    return warn("Scheduled jobs", `${file} could not be parsed (${e.message})`,
-      "The scheduler will treat this as no jobs at all. Fix the JSON or the schedules are silently gone.");
+  let jobs = kept?.jobs, error = kept?.error;
+  if (!kept) { try { jobs = JSON.parse(readFileSync(file, "utf8")); } catch (e) { error = e.message; } }
+  if (error) {
+    return warn("Scheduled jobs", `${file} could not be parsed (${error})`,
+      "No scheduled job runs while this file is damaged. Fix the JSON, or restore it from a backup.");
   }
   const count = Array.isArray(jobs) ? jobs.length : 0;
   if (!count) return ok("Scheduled jobs", "none configured");
@@ -530,6 +542,7 @@ export function parseFleet(file) {
       runtimeEnv: Object.fromEntries(["BOT_RUNTIME", "BOT_MODEL", "CODEX_BIN", "CLAUDE_BIN", "CLAUDE_MODEL", "SUMMARIZE_MODEL",
         ...require_("../../lib/runtime/index.js").CLAUDE_ONLY_SETTINGS].map((k) => [k, pick(k)]).filter(([, v]) => v != null)),
       stateDir: pick("BOT_STATE_DIR"),
+      recordDir: pick("BOT_RECORD_DIR"),
       historyDir: pick("BOT_HISTORY_DIR"),
       allowedUsers: pick("ALLOWED_USERS"),
       sessionTimeoutMs: Number(pick("SESSION_TIMEOUT_MS")) || null,
@@ -606,8 +619,11 @@ export async function checkFleet(file, harnessDir, env = process.env) {
     out.push({ ...(await checkRuntimeCli(b.runtimeEnv)), name: `${label}: runtime` });
     out.push({ ...checkAllowlist(b.allowedUsers), name: `${label}: ALLOWED_USERS` });
     out.push({ ...checkStateDir(b.stateDir, b.historyDir, harnessDir), name: `${label}: state dir` });
+    const recordEnv = b.recordDir ? { ...env, BOT_RECORD_DIR: b.recordDir } : env;
+    const record = checkRecordDir(b.stateDir, b.historyDir, b.claudeCwd, harnessDir, recordEnv);
+    if (record) out.push({ ...record, name: `${label}: record folder` });
     out.push({
-      ...checkScheduleCadence(b.stateDir, b.historyDir, harnessDir, b.sessionTimeoutMs || Number(env.SESSION_TIMEOUT_MS) || 30 * 60 * 1000),
+      ...checkScheduleCadence(b.stateDir, b.historyDir, harnessDir, b.sessionTimeoutMs || Number(env.SESSION_TIMEOUT_MS) || 30 * 60 * 1000, b.name, recordEnv),
       name: `${label}: schedules`,
     });
     out.push({ ...checkRunningCodeFresh(harnessDir, b.name), name: `${label}: running code` });

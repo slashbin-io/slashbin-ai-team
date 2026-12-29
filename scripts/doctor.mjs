@@ -13,7 +13,7 @@ import { fileURLToPath } from "url";
 import {
   checkNode, checkRuntimeCli, checkDiscordToken, checkMessageContentIntent,
   checkClaudeCwd, checkPortFree, checkAllowlist, checkEcosystem, checkStateDir,
-  checkReservedCommands, checkScheduleCadence, checkRunningCodeFresh,
+  checkReservedCommands, checkScheduleCadence, checkRecordDir, checkRunningCodeFresh,
   checkBillingKeyAbsent, checkResolveOwn, checkFleet, parseFleet, render, skip, bad,
 } from "./lib/checks.mjs";
 import { createRequire } from "module";
@@ -74,13 +74,15 @@ if (PER_BOT_ENV) {
   results.push(skip("ALLOWED_USERS", "per-bot — each app sets its own", DEFER));
 } else {
   results.push(checkStateDir(process.env.BOT_STATE_DIR, process.env.BOT_HISTORY_DIR, HARNESS));
+  const record = checkRecordDir(process.env.BOT_STATE_DIR, process.env.BOT_HISTORY_DIR, process.env.CLAUDE_CWD || process.cwd(), HARNESS);
+  if (record) results.push(record);
   results.push(checkAllowlist(process.env.ALLOWED_USERS));
 }
 // Upgrade readiness — what bites on the next restart, which is the question an
 // operator actually has and the one nothing used to answer.
 results.push(checkBillingKeyAbsent(process.env));
 if (!PER_BOT_ENV) { const resolveOwn = checkResolveOwn(process.env); if (resolveOwn) results.push(resolveOwn); }
-results.push(checkScheduleCadence(process.env.BOT_STATE_DIR, process.env.BOT_HISTORY_DIR, HARNESS, SESSION_TIMEOUT_MS));
+results.push(checkScheduleCadence(process.env.BOT_STATE_DIR, process.env.BOT_HISTORY_DIR, HARNESS, SESSION_TIMEOUT_MS, process.env.BOT_NAME || "bot"));
 results.push(checkRunningCodeFresh(HARNESS, process.env.BOT_NAME));
 results.push(...checkEcosystem(ECOSYSTEM, HARNESS));
 

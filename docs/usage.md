@@ -205,8 +205,11 @@ where the server is.
 <details>
 <summary>The shape of a job</summary>
 
-Jobs live in the company record's keyed state (`schedules/<bot>`; in private-channel mode
-`schedules/<bot>/<channel folder>`), written only by the bot. You never edit them by hand: ask the
+Each bot keeps its own list (in private-channel mode, one per channel folder), written only by
+the bot. It lives on the bot's machine under `BOT_RECORD_DIR`, or in a company record
+service when `COMPANY_RECORD_BASE_URL`, `COMPANY_RECORD_READ_TOKEN` and
+`SLASHBIN_STATE_SIGNING_KEY__TEAM_BOT` are all set. Setting only some of the three is refused: no
+job runs until the rest are set or all are removed. You never edit them by hand: ask the
 bot, or run the schedule skill, which leaves a request the bot applies when the reply ends. A job
 looks like:
 

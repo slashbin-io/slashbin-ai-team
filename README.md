@@ -302,6 +302,7 @@ For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
 | Variable | Default | Description |
 |---|---|---|
 | `BOT_STATE_DIR` | `BOT_HISTORY_DIR` | **One root for everything a bot remembers** — buffer, sessions, and the default parent for the rest |
+| `BOT_RECORD_DIR` | `~/.local/state/slashbin-ai-team/<state root name>-<hash>` | Without a company record: where the bot keeps its schedules, seen channels, checkpoints and board state. It must lie outside every folder an agent run can write (`CLAUDE_CWD`, `BOT_STATE_DIR`, the attachments and outbox folders, `BOT_CONFINE_WRITE`, `BOT_BOARD_WRITE_PATHS`), or the bot refuses to start. If you move `BOT_STATE_DIR`, set this to the old folder to keep the lists |
 | `BOT_HISTORY_DIR` | `.bot-history` | Daily summaries only — the reviewable record |
 | `BOT_ATTACHMENTS_DIR` | `<history>/attachments` | Inbound files. A `restricted` bot can always read this folder; no `BOT_PERMISSION_ALLOW` rule is needed. Worth pointing **outside any git repo** — these are arbitrary user-supplied binaries, and a working tree loses them to `git clean -x` or a re-clone |
 | `BOT_OUTBOX_DIR` | `<history>/outbox` | Files written here are sent to the user |

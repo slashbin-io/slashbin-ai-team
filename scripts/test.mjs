@@ -37,7 +37,8 @@ if (!files.length) {
 }
 
 const scratch = mkdtempSync(join(tmpdir(), "slashbin-ai-team-test-"));
-const env = { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch };
+// XDG_STATE_HOME: a bot with no company record keeps its lists there; a test's must not reach the user's own.
+const env = { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch, XDG_STATE_HOME: join(scratch, "state-home") };
 const clean = () => rmSync(scratch, { recursive: true, force: true });
 
 let code = 0;

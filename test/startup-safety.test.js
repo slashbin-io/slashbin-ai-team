@@ -381,7 +381,7 @@ check("bypass keeps BOT_PERMISSION_DENY", () => {
   const fn = /function permissionArgs[\s\S]*?\n}/.exec(bot)[0];
   const bypass = /if \(PERMISSION_MODE === "bypass"\) \{[\s\S]*?\n  \}/.exec(fn);
   assert.ok(bypass, "bypass branch not found");
-  assert.ok(/PERMISSION_DENY \? \["--disallowedTools", PERMISSION_DENY\]/.test(bypass[0]),
+  assert.ok(/const deny = \[PERMISSION_DENY, /.test(fn) && /deny\.length \? \["--disallowedTools", \.\.\.deny\]/.test(bypass[0]),
     "the bypass branch drops the deny list");
 });
 

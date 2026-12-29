@@ -181,6 +181,17 @@ check("token variable NAMES are reported, values never", () => {
   assert.ok(!raw.includes("SUPER-SECRET-VALUE"), "a token value reached the output");
 });
 
+check("two bots that share one record folder are each reported, with several lists each", () => {
+  const dir = build({ version: "3.0.0" }), kept = join(dir, "kept");
+  const app = (n) => `{\n name: '${n}', env: {\n BOT_NAME: '${n}',\n BOT_RECORD_DIR: '${kept}',\n } },`;
+  writeFileSync(join(dir, "ecosystem.config.js"), `module.exports = {\n apps: [\n${app("one")}\n${app("two")}\n ],\n};\n`);
+  mkdirSync(kept);
+  for (const bot of ["one", "two"]) for (const scope of ["", "%2F222"])
+    writeFileSync(join(kept, `schedules%2F${bot}${scope}.json`), JSON.stringify({ version: 1, value: { jobs: [{ id: bot + scope, cron: "0 9 * * *", channel: "1", prompt: "x" }] } }));
+  const hits = advise(dir).recommendations.filter((x) => /Back up schedules/.test(x.title));
+  assert.deepStrictEqual(hits.map((x) => [x.title.match(/for (\w+)/)[1], x.evidence?.jobCount ?? Number(x.detail.match(/^(\d+) job/)?.[1])]), [["one", 2], ["two", 2]], JSON.stringify(hits));
+});
+
 check("a directory that is not a harness exits cleanly", () => {
   const dir = mkdtempSync(join(tmpdir(), "advisor-empty-"));
   made.push(dir);
@@ -193,6 +204,6 @@ check("a directory that is not a harness exits cleanly", () => {
 
 for (const d of made) rmSync(d, { recursive: true, force: true });
 
-const total = 14;
+const total = 15;
 console.log(`\n${total - failures} passed, ${failures} failed\n`);
 process.exit(failures ? 1 : 0);

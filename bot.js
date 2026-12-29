@@ -946,6 +946,15 @@ if (PERMISSION_MODE === "bypass") {
     { source: PERMISSION_MODE_SOURCE },
     "Permission mode is bypass — this bot runs with ALL tools and no permission checks. Anyone allowed to talk to it can run arbitrary commands on this host. Remove it to fall back to BOT_ALLOWED_TOOLS."
   );
+  // Said, not refused: 2.8 kept the same list where the same run could write it, and
+  // a refusal would stop that install on upgrade (SECURITY.md, "Out of scope").
+  if (RECORD_DIR && !CONFINE.enabled) {
+    log.warn(
+      { records: RECORD_DIR },
+      "The bot's schedules and checkpoints are files its user owns, so a command run by this bot can change them. " +
+        (CODEX ? "BOT_CONFINE does not support BOT_RUNTIME=codex yet." : "Set BOT_CONFINE=true to keep every run away from them.")
+    );
+  }
 } else {
   log.info(
     { tools: ALLOWED_TOOLS, source: PERMISSION_MODE_SOURCE },

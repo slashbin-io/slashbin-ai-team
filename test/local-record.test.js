@@ -137,6 +137,19 @@ const VARS = ["COMPANY_RECORD_BASE_URL", "COMPANY_RECORD_READ_TOKEN", "SLASHBIN_
     for (const dir of [work, join(work, "deep", "er"), join(root, "alias", "x")]) assert.match(recordProblem(dir, [d, work]), /BOT_RECORD_DIR/);
   });
 
+  await check("a bypass bot is told at start that its commands can change the records; a restricted or confined one is not", () => {
+    const start = (extra) => { const d = fresh(), r = spawnSync(process.execPath, [join(__dirname, "..", "bot.js")], { cwd: d, encoding: "utf8", timeout: 30_000,
+      env: { PATH: process.env.PATH, HOME: root, DISCORD_TOKEN: "x", BOT_STATE_DIR: d, CLAUDE_CWD: fresh(), BOT_RECORD_DIR: join(root, "kept-warn"), BOT_TIMEZONE: "UTC", BOT_REQUIRE_ALLOWLIST: "true", ...extra } }); return r.stdout + r.stderr; };
+    const told = /a command run by this bot can change them/;
+    const open = start({ BOT_PERMISSION_MODE: "bypass" });
+    assert.match(open, told);
+    assert.match(open, /ALLOWED_USERS is empty/, "warned, not refused: it reaches the next check");
+    assert.doesNotMatch(start({}), told);
+    const confined = start({ BOT_PERMISSION_MODE: "bypass", BOT_CONFINE: "true" });
+    assert.match(confined, /Permission mode is bypass/);
+    assert.doesNotMatch(confined, told);
+  });
+
   await check("the bot refuses to start on a record folder a run can write, and passes that point on one it cannot", () => {
     const d = fresh(), work = fresh();
     const start = (dir) => spawnSync(process.execPath, [join(__dirname, "..", "bot.js")], { cwd: d, encoding: "utf8", timeout: 30_000,

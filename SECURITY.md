@@ -62,6 +62,7 @@ stating plainly.
 
 | Version | Supported |
 |---|---|
+| 3.x | Yes |
 | 2.x | Yes |
 | 1.x | No — upgrade (see `UPGRADING.md`) |
 

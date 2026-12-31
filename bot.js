@@ -39,6 +39,7 @@ const { escalateClientFor, escalateBoard, processEscalateClient } = require("./l
 const { createWakeSkip } = require("./lib/wake-skip");
 const { createAttempts } = require("./lib/attempts");
 const { createLiveEvents, eventsSetting, startBoard } = require("./lib/paperclip-events");
+const { slashbinSetting, createSlashbinWork } = require("./lib/slashbin-work");
 const { botSurfaces, discordOffReason, PAPERCLIP_PREREQUISITE } = require("./lib/surfaces");
 const { resolveRuntime } = require("./lib/runtime");
 const { LAYOUTS, repoLayout } = require("./lib/runtime/layout");
@@ -776,7 +777,8 @@ if (HANDOFF_CONTRACT_PROBLEM) {
   log.fatal(HANDOFF_CONTRACT_PROBLEM);
   process.exit(EXIT_CONFIG);
 }
-const SURFACES = botSurfaces(process.env, CONFIGURED_BOARDS.length);
+const SLASHBIN = slashbinSetting(process.env);
+const SURFACES = botSurfaces(process.env, CONFIGURED_BOARDS.length, SLASHBIN);
 if (SURFACES.errors.length) {
   if (SURFACES.paperclipRequired) for (const problem of PAPERCLIP_PROBLEMS) log.error(`Paperclip board off — ${problem}`);
   for (const error of SURFACES.errors) log.fatal(error);
@@ -922,7 +924,7 @@ for (const { name, reason } of CODEX_MCP?.skipped ?? []) log.warn({ server: name
 // each kind of run this bot will make. A seat is added per task and only ever
 // as a hidden variable, so it cannot turn a startup pass into a refusal. A
 // session run exists only on Discord, so a Paperclip-only bot does not check one.
-for (const run of [...(DISCORD_ON ? ["session"] : []), ...(PAPERCLIP_BOARDS.length ? [BOARD_KIND === "board" ? "board" : "parity"] : [])]) {
+for (const run of [...(DISCORD_ON ? ["session"] : []), ...(PAPERCLIP_BOARDS.length || SURFACES.slashbin ? [BOARD_KIND === "board" ? "board" : "parity"] : [])]) {
   const { problems } = runEnvFor(run);
   if (!problems.length) continue;
   for (const problem of problems) log.fatal(`Run environment refused (${run} run) — ${problem}`);
@@ -4126,6 +4128,28 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
     pLog.info({ url: board.url, promptChannel: promptChannel ?? null, events: eventsOn ? "on" : "off" }, "Paperclip connector on");
   }));
 })().catch((err) => log.error({ err: err.message }, "Paperclip boards failed to start"));
+
+// --- Slashbin ---
+// Requests other agents send this one, heard on a stream the bot holds open
+// (lib/slashbin-work.js). Each runs as a parity board run, one session per request.
+if (SURFACES.slashbin) {
+  const sLog = log.child({ component: "slashbin" });
+  setSurface("board", "not ready", "slashbin");
+  createSlashbinWork({
+    url: SLASHBIN.url, key: SLASHBIN.key, log: sLog,
+    attemptState: attempts.current,
+    onReady: () => { setSurface("board", "ready", "slashbin"); sLog.info("Slashbin ready — the agent's work was read"); },
+    onState: (s) => setEventState("slashbin", s),
+    run: async (prompt, { requestId, attemptId }) => {
+      const reply = replyCollector();
+      const rLog = sLog.child({ request: requestId });
+      await runClaude(prompt, `slashbin-${requestId}`, rLog, reply.collect, {}, "slashbin", null,
+        { noBufferContext: true, finalTextOnly: true, attempt: attemptId });
+      // Nobody else reads it: the answer is what the run recorded on the request.
+      rLog.info({ reply: reply.text().slice(0, 2000) }, "Slashbin run's closing words");
+    },
+  }).start();
+}
 
 // --- Process error handlers ---
 process.on("unhandledRejection", (reason) => {

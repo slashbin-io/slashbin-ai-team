@@ -20,7 +20,8 @@ Which seat a run is in decides who owes what: check the process before you read 
 
 ## 1. Surfaces
 
-Surfaces (`SURFACE_NAMES`, `lib/surfaces.js`): `discord`, `paperclip`. A bot with no
+Surfaces (`SURFACE_NAMES`, `lib/surfaces.js`): `discord`, `paperclip`,
+`slashbin`. A bot with no
 `DISCORD_TOKEN` and a board is Paperclip-only and builds no Discord client: it has no
 channels, so nothing is said to it in chat.
 
@@ -29,6 +30,7 @@ channels, so nothing is said to it in chat.
 | an app's `MONITOR_CHANNELS` | replies to every message there with no `@mention` | answer only in channels the coordinator's own seat monitors |
 | elsewhere, or a DM | replies only when `@mentioned`, and only to `ALLOWED_USERS` (humans) and `ALLOWED_BOTS`; anyone else is silently ignored | none |
 | `ALLOWED_CHANNELS` set | mentions work only in those channels | none |
+| `SLASHBIN_URL` and `SLASHBIN_AGENT_KEY` set | runs the agent when a request in Slashbin is its move, one run per version of the request ([Slashbin](slashbin.md)) | read the outcome on the request: the run's reply goes to the bot's log only |
 
 ## 2. Reserved commands
 

@@ -33,8 +33,9 @@ function request(id, { state = "requested", waitingOn = "recipient", from = THEM
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
 
 /** The module on a fake clock, with a server whose stream and work list the test sets. */
-function world({ requests = [], attempts = {}, outcome = () => {}, open = () => 200, ...options } = {}) {
-  const w = { requests, attempts, runs: [], logs: [], states: [], ready: 0, lists: 0, opens: 0, now: 1_000_000, broken: false };
+function world({ requests = [], attempts = {}, saved = {}, at = 1_000_000, outcome = () => {}, open = () => 200, ...options } = {}) {
+  // `attempts` and `saved` are what is on disk: a second world given them is the same bot restarted.
+  const w = { requests, attempts, saved, runs: [], follows: [], logs: [], states: [], ready: 0, lists: 0, sent: 0, opens: 0, now: at, broken: false };
   let timers = [], nextId = 1, push = null;
   const setTimer = (fn, ms) => { const t = { id: nextId++, fn, at: w.now + ms }; timers.push(t); return t.id; };
   const clearTimer = (id) => { timers = timers.filter((t) => t.id !== id); };
@@ -64,24 +65,37 @@ function world({ requests = [], attempts = {}, outcome = () => {}, open = () => 
       })() };
     }
     if (w.broken) return { ok: false, status: 503, headers: new Headers(), text: async () => "" };
-    const { name } = JSON.parse(init.body).params;
+    const { name, arguments: args } = JSON.parse(init.body).params;
     if (name === "who_am_i") return json({ agent: ME });
+    if (name === "get_request") {
+      const one = w.requests.find((r) => r.id === args.requestId && !w.unreadable);
+      if (one) w.sent += 1 + one.history.length;
+      return one ? json(one) : { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "No such request." }] } }) };
+    }
     w.lists++;
+    for (const r of w.requests) w.sent += 1 + r.history.length;
     return json({ requests: w.requests, more: false });
   };
   const run = async (prompt, { requestId, attemptId }) => {
-    w.runs.push({ prompt, requestId, attemptId });
-    w.attempts[attemptId] = { phase: "finished", exit: { code: 0 } };
+    // As lib/attempts.js: an attempt launches once, and one launched already is only followed.
+    const follow = w.attempts[attemptId]?.phase === "finished";
+    (follow || w.attempts[attemptId]?.phase === "running" ? w.follows : w.runs).push({ prompt, requestId, attemptId });
+    if (!follow) w.attempts[attemptId] = { phase: "finished", exit: { code: 0, at: new Date(w.now).toISOString() } };
     const result = await outcome(attemptId, w);
+    if (follow) {
+      if (result instanceof Error) throw result;
+      return;
+    }
     if (result instanceof Error) {
-      if (!result.neverLaunched) w.attempts[attemptId] = { phase: "finished", exit: { code: 1 } };
+      if (!result.neverLaunched) w.attempts[attemptId].exit.code = result.exitCode ?? 1;
       else delete w.attempts[attemptId];
       throw result;
     }
     if (result) w.attempts[attemptId] = result;
   };
   w.work = createSlashbinWork({ url: "https://slashbin.example", key: "the-key", run, log, random: () => 0.5,
-    attemptState: (id) => w.attempts[id] ?? { phase: "none" }, onReady: () => { w.ready++; }, onState: (s) => w.states.push(s),
+    attemptState: (id) => w.attempts[id] ?? { phase: "none" }, outcomeOf: (id) => w.saved[id] ?? null, recordOutcome: (id, value) => { w.saved[id] = value; }, onReady: () => { w.ready++; }, onState: (s) => w.states.push(s),
     fetch: fetchFake, setTimer, clearTimer, now: () => w.now, ...options });
   w.send = async (text) => { push(text); await settle(); };
   w.advance = async (ms) => {
@@ -101,7 +115,10 @@ function world({ requests = [], attempts = {}, outcome = () => {}, open = () => 
   w.ids = () => w.runs.map((r) => r.attemptId);
   return w;
 }
-const refusal = (kind, resetAtMs = null) => Object.assign(new Error("refused"), { refusal: { kind, reason: kind, resetAtMs } });
+const refusal = (kind, resetAtMs = null, exitCode = 1) => Object.assign(new Error("refused"), { exitCode, refusal: { kind, reason: kind, resetAtMs } });
+/** The same bot after a restart: what was on disk is kept, all else is new. */
+const restart = (w, more = {}) => world({ requests: w.requests, attempts: w.attempts, saved: w.saved, at: w.now, ...more }).start();
+
 
 /** A clean env, and bot.js run until it exits or `until(output)` holds. */
 function botEnv(dir, name, port, extra = {}) {
@@ -218,7 +235,7 @@ async function waitFor(cond, what, ms = 20000) {
     const w = await world({ requests: [request("r1", { state: "accepted", by: [THEM, ME] })] }).start();
     assert.strictEqual(w.runs.length, 0);
   });
-  await check("runs go one at a time, and the list is read again between them", async () => {
+  await check("runs go one at a time, and the list is read again after them", async () => {
     let active = 0, most = 0;
     const w = await world({ requests: [request("r1"), request("r2")], outcome: async () => {
       most = Math.max(most, ++active);
@@ -227,16 +244,44 @@ async function waitFor(cond, what, ms = 20000) {
     } }).start();
     assert.deepStrictEqual(w.ids(), ["slashbin-r1-v1", "slashbin-r2-v1"]);
     assert.strictEqual(most, 1);
-    assert.strictEqual(w.lists, 3);
+    assert.strictEqual(w.lists, 2);
+  });
+  await check("a backlog costs in proportion to its size, and each request runs once", async () => {
+    for (const n of [25, 50, 100, 200]) {
+      const w = await world({ requests: Array.from({ length: n }, (_, i) => request(`r${i}`)),
+        outcome: (id, w) => { w.requests = w.requests.filter((r) => !id.startsWith(`slashbin-${r.id}-`)); } }).start();
+      for (let i = 0; i < 50 && w.requests.length; i++) await settle();
+      await settle();
+      assert.strictEqual(new Set(w.ids()).size, n);
+      assert.strictEqual(w.runs.length, n);
+      assert.strictEqual(w.sent, 4 * n, `${n} requests: ${w.sent} requests and history entries were read`);
+    }
+  });
+  await check("a request withdrawn, answered or gone while another ran is not run", async () => {
+    for (const change of [() => request("r2", { waitingOn: null, state: "cancelled", by: [THEM, THEM] }), () => request("r2", { state: "returned", waitingOn: "sender", by: [THEM, ME, ME] }), () => null]) {
+      const w = await world({ requests: [request("r1"), request("r2")], outcome: (id, w) => { w.requests = [w.requests[0], change()].filter(Boolean); } }).start();
+      assert.deepStrictEqual(w.ids(), ["slashbin-r1-v1"]);
+    }
+  });
+  await check("a request changed while another ran is run once, at its new version", async () => {
+    const w = await world({ requests: [request("r1"), request("r2")], outcome: (id, w) => { w.requests = [w.requests[0], request("r2", { by: [THEM, THEM] })]; } }).start();
+    assert.deepStrictEqual(w.ids(), ["slashbin-r1-v1", "slashbin-r2-v2"]);
+  });
+  await check("a listed request that cannot be read is not run, and not asked for in a tight loop", async () => {
+    const w = world({ requests: [request("r1")] });
+    w.unreadable = true;
+    await w.start();
+    assert.deepStrictEqual([w.runs.length, w.lists], [0, 1]);
   });
   await check("a run still going from before a restart is followed, under its own id", async () => {
     const w = await world({ requests: [request("r1", { state: "accepted", by: [THEM, ME] })], attempts: { "slashbin-r1-v1": { phase: "running" } } }).start();
-    assert.deepStrictEqual(w.ids(), ["slashbin-r1-v1"]);
+    assert.deepStrictEqual([w.ids(), w.follows.map((r) => r.attemptId)], [[], ["slashbin-r1-v1"]]);
   });
   await check("a run that ended while the bot was down is not repeated", async () => {
     const w = await world({ requests: [request("r1")], attempts: { "slashbin-r1-v1": { phase: "finished", exit: { code: 0 } } } }).start();
     await w.advance(60 * MIN);
     assert.strictEqual(w.runs.length, 0);
+    assert.strictEqual(w.follows.length, 1, "how it ended is read once");
   });
   await check("an id that is not a plain id is never used", async () => {
     const w = await world({ requests: [request("../r1")] }).start();
@@ -297,6 +342,74 @@ async function waitFor(cond, what, ms = 20000) {
   await check("one failing request does not hold up another", async () => {
     const w = await world({ requests: [request("r1"), request("r2")], outcome: (id) => (id.includes("r1") ? new Error("exit 1") : undefined) }).start();
     assert.deepStrictEqual(w.ids(), ["slashbin-r1-v1", "slashbin-r2-v1"]);
+  });
+
+  console.log("\nAfter a restart");
+  const HOUR = 60 * MIN;
+  for (const code of [0, 1]) {
+    const limits = [["a stated reset", (now) => now + 2 * HOUR, 2 * HOUR], ["no reset", () => null, 15 * MIN], ["a reset already past", (now) => now - MIN, MIN]];
+    for (const [what, resetAt, wait] of limits) {
+      for (const seen of [true, false]) {
+        await check(`a usage limit (exit ${code}, ${what}) ${seen ? "seen before" : "that ended during"} the restart waits its time, then runs again`, async () => {
+          const until = resetAt(1_000_000);
+          const first = await world({ requests: [request("r1")], outcome: () => refusal("usage_limit", until, code) }).start();
+          first.work.stop();
+          const w = await restart(first, { saved: seen ? first.saved : {}, outcome: (id) => (id === "slashbin-r1-v1" ? refusal("usage_limit", until, code) : undefined) });
+          await w.advance(wait - 1000);
+          assert.strictEqual(w.runs.length, 0, "ran early");
+          await w.advance(2000);
+          assert.deepStrictEqual(w.ids(), ["slashbin-r1-v1-2"]);
+          await w.advance(24 * HOUR);
+          assert.strictEqual(w.runs.length, 1);
+        });
+      }
+    }
+    await check(`usage limits (exit ${code}) count to five runs with a restart after each, and no sixth`, async () => {
+      const outcome = () => refusal("usage_limit", null, code);
+      let w = await world({ requests: [request("r1")], outcome }).start();
+      const ids = w.ids();
+      for (let n = 1; n <= 6; n++) {
+        w.work.stop();
+        w = await restart(w, { outcome });
+        await w.advance(16 * MIN);
+        ids.push(...w.ids());
+        assert.strictEqual(ids.length, Math.min(n + 1, 5));
+      }
+      assert.deepStrictEqual(ids, ["", "-2", "-3", "-4", "-5"].map((x) => `slashbin-r1-v1${x}`));
+    });
+  }
+  const exits = (code, cause) => () => ({ phase: "finished", exit: { code, ...(cause ? { cause } : {}) } });
+  for (const [what, outcome] of [["blocked content, exit 0", () => refusal("policy_block", null, 0)], ["blocked content, exit 1", () => refusal("policy_block")],
+    ["a normal end", exits(0)], ["a run at its step limit", exits(1)], ["a stop by a person", exits(143, "stopped")], ["a run at its time limit", exits(143, "limit")]]) {
+    await check(`${what} is still the end, seen before the restart or not`, async () => {
+      const first = await world({ requests: [request("r1")], outcome }).start();
+      first.work.stop();
+      for (const saved of [first.saved, {}]) {
+        const w = await restart(first, { saved, outcome });
+        await w.advance(24 * HOUR);
+        assert.strictEqual(w.runs.length, 0);
+      }
+    });
+  }
+  await check("a crash keeps its 15 minutes and its one more run", async () => {
+    const outcome = () => new Error("exit 1");
+    const first = await world({ requests: [request("r1")], outcome }).start();
+    first.work.stop();
+    for (const saved of [first.saved, {}]) {
+      const w = await restart(first, { saved: { ...saved }, attempts: { ...first.attempts }, outcome });
+      await w.advance(14 * MIN);
+      assert.strictEqual(w.runs.length, 0);
+      await w.advance(2 * MIN);
+      w.work.stop();
+      const again = await restart(w, { outcome });
+      await again.advance(24 * HOUR);
+      assert.deepStrictEqual([w.ids(), again.ids()], [["slashbin-r1-v1-2"], []]);
+    }
+  });
+  await check("an end that cannot be saved is said, and followed by no loop", async () => {
+    const w = await world({ requests: [request("r1")], recordOutcome: () => { throw new Error("disk full"); } }).start();
+    assert.deepStrictEqual([w.runs.length, w.follows.length], [1, 0]);
+    assert.ok(w.logs.some((l) => /could not be saved.*disk full/.test(l)));
   });
 
   console.log("\nThe stream");
@@ -368,8 +481,8 @@ async function waitFor(cond, what, ms = 20000) {
     let raw = "";
     req.on("data", (d) => { raw += d; });
     req.on("end", () => {
-      const { name } = JSON.parse(raw).params;
-      const value = name === "who_am_i" ? { agent: ME } : { requests: waiting, more: false };
+      const { name, arguments: args } = JSON.parse(raw).params;
+      const value = name === "who_am_i" ? { agent: ME } : name === "get_request" ? waiting.find((r) => r.id === args.requestId) : { requests: waiting, more: false };
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(value) }] } })}\n\n`);
     });
@@ -381,6 +494,11 @@ async function waitFor(cond, what, ms = 20000) {
 const fs = require("fs");
 let asked = process.argv.slice(2).join(" ");
 try { asked += fs.readFileSync(0, "utf8"); } catch {}
+if (asked.includes("req-limit")) {
+  setTimeout(() => console.log(JSON.stringify({ type: "result", subtype: "success", is_error: true, result: "You've hit your session limit", session_id: "s-1" })), 3000);
+  fs.appendFileSync(${JSON.stringify(notes)}, JSON.stringify({ asked }) + "\\n");
+  return;
+}
 fs.appendFileSync(${JSON.stringify(notes)}, JSON.stringify({ keyReached: process.env.SLASHBIN_AGENT_KEY === ${JSON.stringify(KEY)}, asked }) + "\\n");
 for (const e of [{ type: "system", subtype: "init", session_id: "s-1" },
   { type: "assistant", message: { content: [{ type: "text", text: "RESULT-RECORDED" }] } },
@@ -419,6 +537,20 @@ for (const e of [{ type: "system", subtype: "init", session_id: "s-1" },
     await waitFor(() => /run ended/.test(bot.out), () => bot.out);
     assert.deepStrictEqual(ran().map((r) => /req-\d/.exec(r.asked)[0]), ["req-1", "req-2", "req-3"]);
     assert.ok(!bot.out.includes(KEY));
+  });
+  await check("a usage limit met while the bot was down, on exit 0, is read after the restart and waits its 15 minutes", async () => {
+    waiting = [request("req-limit")];
+    streams.at(-1).write("event: work\ndata: {}\n\n");
+    await waitFor(() => ran().length === 4, () => bot.out);
+    await stop(bot.child);
+    const attempt = join(dir, "state", "attempts", "slashbin-req-limit-v1");
+    await waitFor(() => existsSync(join(attempt, "exit.json")), () => "the agent never ended");
+    assert.ok(!existsSync(join(attempt, "outcome.json")));
+    bot = await runBot(env, cwd, { until: (o) => /Slashbin request: run failed/.test(o) });
+    const read = (name) => JSON.parse(readFileSync(join(attempt, name), "utf8"));
+    assert.strictEqual(read("exit.json").code, 0);
+    assert.deepStrictEqual(read("outcome.json"), { result: "refused", until: Date.parse(read("exit.json").at) + 15 * MIN });
+    assert.strictEqual(ran().length, 4, "it was run again");
   });
   await stop(bot.child);
   for (const s of streams) s.destroy();

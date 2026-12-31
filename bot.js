@@ -2896,6 +2896,8 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         reqLog.info({ sessionId: state.sessionId, code }, "Ephemeral run — session not stored");
       }
 
+      // A limit "resets at 5pm" counts from when the run ended, which for one followed after a restart is not now.
+      const endedAtMs = Date.parse(child.exit?.at ?? "") || Date.now();
       if (code !== 0) {
         if (child._intentionalKill) {
           reqLog.info({ code, elapsed }, "Claude process intentionally killed");
@@ -2932,7 +2934,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         // merits. Read from the run's last word only — the final result event
         // and stderr — never from what the model wrote.
         const refusal = child.died || child.neverStarted ? undefined
-          : detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL);
+          : detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL, endedAtMs);
         if (refusal) {
           failure.refusal = refusal;
           reqLog.warn({ code, reason: refusal.reason, resetAt: refusal.resetAtMs ? new Date(refusal.resetAtMs).toISOString() : null }, "Claude refused the run — a usage or rate limit or a policy block, not a failure");
@@ -2945,7 +2947,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       // on an is_error result and may exit 0. Only a run that gave no answer, or
       // ended on an error result, is read for one — never a real answer.
       // A policy block is read whatever the answer text is: Claude ends a blocked turn with prose and exit 0.
-      const seen = detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL);
+      const seen = detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL, endedAtMs);
       const refusal = seen?.kind === "policy_block" || state.resultIsError || !fullResponse.trim() ? seen : undefined;
       if (refusal) {
         const failure = new Error(`Claude refused the run: ${refusal.reason}`);
@@ -4137,7 +4139,7 @@ if (SURFACES.slashbin) {
   setSurface("board", "not ready", "slashbin");
   createSlashbinWork({
     url: SLASHBIN.url, key: SLASHBIN.key, log: sLog,
-    attemptState: attempts.current,
+    attemptState: attempts.current, outcomeOf: attempts.outcome, recordOutcome: attempts.recordOutcome,
     onReady: () => { setSurface("board", "ready", "slashbin"); sLog.info("Slashbin ready — the agent's work was read"); },
     onState: (s) => setEventState("slashbin", s),
     run: async (prompt, { requestId, attemptId }) => {

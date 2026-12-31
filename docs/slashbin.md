@@ -89,7 +89,9 @@ only what was recorded on the request.
 | It was stopped by a person, or reached its time limit | No more runs for that version |
 | It ended normally without acting on the request | No more runs for that version; the request still waits in Slashbin |
 
-A new action on the request starts again from the first run.
+A new action on the request starts again from the first run. Restarting the bot changes
+none of this: how each run ended is kept with it, waits and counts included, and a run
+that ended while the bot was down is read when it starts, not run again.
 
 ## What a run can see
 

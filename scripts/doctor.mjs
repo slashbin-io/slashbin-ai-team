@@ -19,8 +19,9 @@ import {
 import { createRequire } from "module";
 
 const require = createRequire(import.meta.url);
-const { botSurfaces } = require("../lib/surfaces.js");
+const { botSurfaces, discordOffReason } = require("../lib/surfaces.js");
 const { paperclipBoards } = require("../lib/paperclip.js");
+const { slashbinSetting } = require("../lib/slashbin-work.js");
 
 const HARNESS = dirname(dirname(fileURLToPath(import.meta.url)));
 const ECOSYSTEM = join(HARNESS, "ecosystem.config.js");
@@ -35,7 +36,7 @@ const SESSION_TIMEOUT_MS = Number(process.env.SESSION_TIMEOUT_MS) || 30 * 60 * 1
 // the 2-bot host with nothing wrong, so the gate stopped being read.
 // `--fleet` checks each bot properly, against its own token and its own cwd.
 const FLEET_BOTS = parseFleet(ECOSYSTEM);
-const SURFACES = botSurfaces(process.env, paperclipBoards(process.env).boards.length);
+const SURFACES = botSurfaces(process.env, paperclipBoards(process.env).boards.length, slashbinSetting(process.env));
 const PER_BOT_ENV = FLEET_BOTS.length > 0 && !process.env.DISCORD_TOKEN && !process.env.CLAUDE_CWD;
 const DEFER = `This host runs ${FLEET_BOTS.length} bot(s) from ecosystem.config.js, each with its own credentials. Run \`npm run doctor:fleet\` — it checks every bot against its own token and CLAUDE_CWD.`;
 
@@ -56,8 +57,8 @@ if (PER_BOT_ENV) {
   // thing wrong, and a bot with Discord off has no token to check.
   for (const error of SURFACES.errors) results.push(bad("Surfaces", `the bot refuses to start: ${error}`, null));
   if (!SURFACES.discord) {
-    results.push(skip("Discord token", "Discord off — BOT_SURFACES=paperclip", null));
-    results.push(skip("Message Content Intent", "Discord off — BOT_SURFACES=paperclip", null));
+    results.push(skip("Discord token", discordOffReason(SURFACES), null));
+    results.push(skip("Message Content Intent", discordOffReason(SURFACES), null));
   }
   results.push(await checkClaudeCwd(process.env.CLAUDE_CWD || process.cwd(), HARNESS));
 } else {

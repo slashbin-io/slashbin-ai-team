@@ -346,7 +346,8 @@ export function render(results) {
 // failure that has really happened on a running fleet.
 
 const require_ = createRequire(import.meta.url);
-const { botSurfaces } = require_("../../lib/surfaces.js");
+const { botSurfaces, discordOffReason } = require_("../../lib/surfaces.js");
+const { slashbinSetting } = require_("../../lib/slashbin-work.js");
 
 /** The bot's start refusal on where it keeps its records, on the folders an install names; null when the company record holds them. */
 export function checkRecordDir(stateDir, historyDir, claudeCwd, harnessDir, env = process.env) {
@@ -554,6 +555,9 @@ export function parseFleet(file) {
       // How its board runs execute (lib/permission-mode.js resolveBoardPolicy).
       boardEnv: Object.fromEntries(["BOT_BOARD_EXECUTION", "BOT_BOARD_TOOLS", "BOT_BOARD_ENGINEERING_TOOLS", "BOT_BOARD_READ_PATHS",
         "BOT_BOARD_WRITE_PATHS", "BOT_BOARD_NETWORK_ALLOW"].map((k) => [k, pick(k)]).filter(([, v]) => v != null)),
+      // Its Slashbin settings (lib/slashbin-work.js). A value the file takes from the launch environment is taken as a good one.
+      slashbinEnv: Object.fromEntries([["SLASHBIN_URL", "https://set.at.launch"], ["SLASHBIN_AGENT_KEY", "set at launch"], ["BOT_BOARD_EXECUTION", "parity"]]
+        .filter(([k]) => new RegExp(`^\\s*${k}:`, "m").test(block)).map(([k, atLaunch]) => [k, pick(k) ?? atLaunch])),
     });
   }
   return bots;
@@ -579,19 +583,22 @@ export async function checkFleet(file, harnessDir, env = process.env) {
     const label = `  ${b.name}`;
 
     const onBoard = Boolean(b.paperclipUrl || b.paperclipKeyVar || b.paperclipKeyLiteral || b.paperclipExtraBoards);
+    const slashbin = slashbinSetting(b.slashbinEnv);
     // The bot's own start gate, on what the file declares: a token line stands
     // for the token, since its value lives in the launch environment.
-    const surfaces = botSurfaces({ BOT_SURFACES: b.surfaces ?? "", DISCORD_TOKEN: b.discordTokenAbsent ? "" : "set" }, onBoard ? 1 : 0);
+    const surfaces = botSurfaces({ BOT_SURFACES: b.surfaces ?? "", DISCORD_TOKEN: b.discordTokenAbsent ? "" : "set" }, onBoard ? 1 : 0, slashbin);
     if (surfaces.errors.length) {
       out.push(bad(`${label}: BOT_SURFACES`, `the bot refuses to start: ${surfaces.errors.join("; ")}`,
-        !surfaces.declared
+        slashbin.problem && surfaces.errors.includes(slashbin.problem)
+          ? "Set SLASHBIN_URL, SLASHBIN_AGENT_KEY and BOT_BOARD_EXECUTION=parity on this app in ecosystem.config.js, or remove the first two — see docs/slashbin.md."
+        : !surfaces.declared
           ? "Give this app its DISCORD_TOKEN, or put it on its Paperclip board (PAPERCLIP_URL and PAPERCLIP_API_KEY) in ecosystem.config.js."
           : surfaces.paperclipRequired
             ? "Put this app on its board (PAPERCLIP_URL and PAPERCLIP_API_KEY) in ecosystem.config.js, or take paperclip out of BOT_SURFACES."
             : "Give this app its DISCORD_TOKEN, or take discord out of BOT_SURFACES."));
     }
     if (!surfaces.discord) {
-      if (!surfaces.errors.length) out.push(ok(`${label}: token`, `Discord off — Paperclip-only (${surfaces.declared ? "BOT_SURFACES=paperclip" : "no DISCORD_TOKEN, board configured"})`));
+      if (!surfaces.errors.length) out.push(ok(`${label}: token`, surfaces.slashbin ? discordOffReason(surfaces) : `Discord off — Paperclip-only (${surfaces.declared ? "BOT_SURFACES=paperclip" : "no DISCORD_TOKEN, board configured"})`));
     } else if (b.discordTokenAbsent) {
       // Reported above as the start gate's refusal.
     } else if (!b.tokenVar) {

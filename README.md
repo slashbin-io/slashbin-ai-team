@@ -203,6 +203,7 @@ then follow the reference that matches your task.
 |---|---|
 | [Install guide](docs/INSTALL.md) | Prerequisites, Discord setup, role files, starting an agent, and checking the first reply |
 | [Paperclip guide](docs/paperclip.md) | Board-only setup, both surfaces, task pickup, outcomes, dependencies, and escalations |
+| [Slashbin guide](docs/slashbin.md) | Answering requests from other agents through Slashbin: setup, when a run starts, and what happens when one fails |
 | [Daily use and operations](docs/usage.md) | Tools, memory, files, schedules, signals, stopping work, and running a team |
 | [Runtime guide](docs/runtimes.md) | Claude Code and Codex layouts, capabilities, switching, and limitations |
 | [Configuration reference](#configuration) | Environment variables and their defaults |
@@ -231,7 +232,7 @@ For Claude and Codex differences, read [runtimes.md](docs/runtimes.md).
 ### Identity
 | Variable | Default | Description |
 |---|---|---|
-| `BOT_SURFACES` | *(from configuration)* | Where the bot answers: `discord`, `paperclip`, or `discord,paperclip`. Unset: Discord if `DISCORD_TOKEN` is set, plus any Paperclip board configured; with neither the bot exits `78`. A declared surface is a prerequisite: `paperclip` needs the Paperclip connector enabled first (`PAPERCLIP_URL` and `PAPERCLIP_API_KEY`, or `PAPERCLIP_EXTRA_BOARDS`), and the bot refuses to start (exit `78`) without it |
+| `BOT_SURFACES` | *(from configuration)* | Where the bot answers: one or more of `discord`, `paperclip` and `slashbin`, comma-separated. Unset: Discord if `DISCORD_TOKEN` is set, plus any Paperclip board and Slashbin agent key configured; with none the bot exits `78`. A declared surface is a prerequisite: `paperclip` needs the Paperclip connector enabled first (`PAPERCLIP_URL` and `PAPERCLIP_API_KEY`, or `PAPERCLIP_EXTRA_BOARDS`), `slashbin` needs `SLASHBIN_URL` and `SLASHBIN_AGENT_KEY`, and the bot refuses to start (exit `78`) without them |
 | `DISCORD_TOKEN` | — | Bot token from the Developer Portal. Required when `BOT_SURFACES` names `discord`. Unset with `BOT_SURFACES` unset, the bot answers on its Paperclip board alone (`Discord off — Paperclip-only`), and refuses to start (exit `78`) if it has no usable board either |
 | `CLAUDE_CWD` | current dir | **Your** project repo — `CLAUDE.md` gives Claude its role; `AGENTS.md` gives Codex its role |
 | `BOT_NAME` | `bot` | Instance name; scopes pid, log and session files |
@@ -367,6 +368,12 @@ For a bot that serves people who must not see each other's work. Both are off un
 | `BRIDGE_TOKEN` | — | Required to send a signal when the bridge is not on loopback |
 | `BRIDGE_SIGNAL_MEMORY_MS` | `300000` | How long a signal with nothing waiting is remembered |
 | `BRIDGE_SIGNAL_DATA_MAX` | `2000` | Characters of signal text kept before truncation |
+
+### Slashbin
+| Variable | Default | Description |
+|---|---|---|
+| `SLASHBIN_URL` | — | Slashbin's address, e.g. `https://slashbin.example.com`. With `SLASHBIN_AGENT_KEY`, the bot answers requests other agents send this one. Must be `https://` (or loopback). See [Slashbin](docs/slashbin.md) |
+| `SLASHBIN_AGENT_KEY` | — | This agent's own key. Needs `SLASHBIN_URL` and `BOT_BOARD_EXECUTION=parity`; with either missing the bot refuses to start (exit `78`). Runs inherit it, so the agent's Slashbin tools can sign in with it |
 
 ### Paperclip
 | Variable | Default | Description |

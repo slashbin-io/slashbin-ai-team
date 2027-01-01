@@ -443,13 +443,14 @@ check("MCP_CONFIG_STRICT holds without MCP_CONFIG, and keeps the repo's own conf
   // Second-pass review of 2.7.0: with MCP_CONFIG unset, mcpArgs() returned []
   // before looking at strict, so the host's servers stayed and EXTRA was dropped.
   // Measured 2026-10-08: --strict-mcp-config alone also drops CLAUDE_CWD/.mcp.json.
-  const fn = /function mcpArgs\(\) \{[\s\S]*?\n\}/.exec(bot)[0];
+  const fn = /function mcpArgs\([^)]*\) \{[\s\S]*?\n\}/.exec(bot)[0];
   const { mkdtempSync, writeFileSync, existsSync } = require("fs");
   const dir = mkdtempSync(join(require("os").tmpdir(), "mcp-"));
   const repoConfig = join(dir, ".mcp.json");
   const { resolve, relative } = require("path");
-  const run = (env, cwd = dir) => new Function("process", "join", "resolve", "existsSync", "CLAUDE_CWD", `${fn}; return mcpArgs();`)(
-    { env }, join, resolve, existsSync, cwd);
+  const run = (env, cwd = dir, mode = "bypass", kind = undefined) => new Function("process", "join", "resolve", "existsSync", "CLAUDE_CWD", "PERMISSION_MODE", "kind", `${fn}; return mcpArgs(kind);`)(
+    { env }, join, resolve, existsSync, cwd, mode, kind);
+  assert.deepStrictEqual(run({}, dir, "restricted"), [], "a repo without the file names none");
   assert.deepStrictEqual(run({ MCP_CONFIG_STRICT: "true" }), ["--strict-mcp-config"]);
   writeFileSync(repoConfig, "{}");
   assert.deepStrictEqual(run({ MCP_CONFIG_STRICT: "true", MCP_CONFIG_EXTRA: "{x}" }),
@@ -460,6 +461,12 @@ check("MCP_CONFIG_STRICT holds without MCP_CONFIG, and keeps the repo's own conf
   assert.deepStrictEqual(run({ MCP_CONFIG: "/a.json", MCP_CONFIG_STRICT: "true" }),
     ["--mcp-config", "/a.json", "--strict-mcp-config"]);
   assert.deepStrictEqual(run({}), [], "without strict, the repo's own config loads by itself");
+  // Measured 2027-01-01: --setting-sources "" drops CLAUDE_CWD/.mcp.json too.
+  for (const kind of ["session", "parity"]) {
+    assert.deepStrictEqual(run({}, dir, "restricted", kind), ["--mcp-config", repoConfig], `a restricted ${kind} run names it`);
+  }
+  assert.deepStrictEqual(run({}, dir, "restricted", "board"), [], "a narrow board run gets no servers");
+  assert.deepStrictEqual(run({ MCP_CONFIG: "/a.json" }, dir, "restricted"), ["--mcp-config", "/a.json"]);
 });
 
 check("MCP_CONFIG_EXTRA is a second --mcp-config, still under strict", () => {

@@ -299,7 +299,7 @@ check("Claude's command line is the one it always was", () => {
       "--verbose",
       ...(CLAUDE_MAX_TURNS ? ["--max-turns", String(CLAUDE_MAX_TURNS)] : []),
       ...(runModel ? ["--model", runModel] : []),
-      ...mcpArgs(),
+      ...mcpArgs(runKind),
       ...settingsArgs({ board: narrowBoard, tmpDir: boardTmp }),
       "--append-system-prompt", systemPrompt,
     ];`), "the Claude argv changed");

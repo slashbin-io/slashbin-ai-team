@@ -383,11 +383,15 @@ function boardAccess() {
 //
 // Strict does not depend on MCP_CONFIG being set. With it unset, strict names the
 // repo's own .mcp.json, which --strict-mcp-config would otherwise drop with the rest.
-function mcpArgs() {
+// A restricted session reads no settings (permissionArgs), and Claude Code finds that
+// file through the project's settings, so it is named there too (measured 2027-01-01:
+// without it, no server loads). A narrow board run gets none: it has no tool servers.
+function mcpArgs(kind = "session") {
   const strict = process.env.MCP_CONFIG_STRICT === "true";
+  const unread = PERMISSION_MODE !== "bypass" && kind !== "board";
   // Absolute: Claude runs inside CLAUDE_CWD, so a relative path would be resolved twice.
   const repoConfig = resolve(CLAUDE_CWD, ".mcp.json");
-  const own = process.env.MCP_CONFIG || (strict && existsSync(repoConfig) ? repoConfig : "");
+  const own = process.env.MCP_CONFIG || ((strict || unread) && existsSync(repoConfig) ? repoConfig : "");
   return [
     ...(own ? ["--mcp-config", own] : []),
     ...(process.env.MCP_CONFIG_EXTRA ? ["--mcp-config", process.env.MCP_CONFIG_EXTRA] : []),
@@ -2609,7 +2613,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       "--verbose",
       ...(CLAUDE_MAX_TURNS ? ["--max-turns", String(CLAUDE_MAX_TURNS)] : []),
       ...(runModel ? ["--model", runModel] : []),
-      ...mcpArgs(),
+      ...mcpArgs(runKind),
       ...settingsArgs({ board: narrowBoard, tmpDir: boardTmp }),
       "--append-system-prompt", systemPrompt,
     ];

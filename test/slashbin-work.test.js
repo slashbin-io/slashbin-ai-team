@@ -31,6 +31,7 @@ function request(id, { state = "requested", waitingOn = "recipient", from = THEM
   return { id, state, waitingOn, from, to, version: by.length, history: by.map((who) => ({ by: who })) };
 }
 
+const weight = (escalations) => escalations.reduce((n, e) => n + 1 + e.steps.length, 0);
 /** An escalation on request `requestId`, as the list shows it, after `steps` steps. */
 function escalation(id, requestId, { state = "asked", key = MY_SEAT, kind = "agent", steps = 1 } = {}) {
   return { id, requestId, state, with: { kind, key, name: "Someone" }, what: "SECRET QUESTION", answer: state === "answered" ? { text: "SECRET ANSWER", by: "Someone" } : null,
@@ -40,9 +41,9 @@ function escalation(id, requestId, { state = "asked", key = MY_SEAT, kind = "age
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
 
 /** The module on a fake clock, with a server whose stream and work list the test sets. */
-function world({ requests = [], escalations, seat = MY_SEAT, attempts = {}, saved = {}, at = 1_000_000, outcome = () => {}, open = () => 200, ...options } = {}) {
+function world({ requests = [], escalations, seat = MY_SEAT, attempts = {}, saved = {}, at = 1_000_000, outcome = () => {}, open = () => 200, unreadable = false, ...options } = {}) {
   // `attempts` and `saved` are what is on disk: a second world given them is the same bot restarted.
-  const w = { requests, escalations, seat, attempts, saved, runs: [], follows: [], logs: [], states: [], ready: 0, lists: 0, sent: 0, opens: 0, now: at, broken: false };
+  const w = { requests, escalations, seat, attempts, saved, runs: [], follows: [], logs: [], states: [], ready: 0, lists: 0, sent: 0, opens: 0, now: at, broken: false, unreadable };
   let timers = [], nextId = 1, push = null;
   const setTimer = (fn, ms) => { const t = { id: nextId++, fn, at: w.now + ms }; timers.push(t); return t.id; };
   const clearTimer = (id) => { timers = timers.filter((t) => t.id !== id); };
@@ -75,13 +76,16 @@ function world({ requests = [], escalations, seat = MY_SEAT, attempts = {}, save
     const { name, arguments: args } = JSON.parse(init.body).params;
     if (name === "who_am_i") return json({ agent: ME, registryActor: w.seat && { key: w.seat, status: "live" } });
     if (name === "get_request") {
-      const one = w.requests.find((r) => r.id === args.requestId && !w.unreadable);
-      if (one) w.sent += 1 + one.history.length;
-      return one ? json(one) : { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+      const about = (w.escalations ?? []).filter((e) => e.requestId === args.requestId);
+      const known = w.requests.find((r) => r.id === args.requestId) ?? (about.length || w.escalations ? { id: args.requestId, version: 1, history: [] } : null);
+      const one = w.unreadable ? null : known;
+      if (one) w.sent += 1 + one.history.length + weight(about);
+      return one ? json({ ...one, escalations: about }) : { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
         text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "No such request." }] } }) };
     }
     w.lists++;
     for (const r of w.requests) w.sent += 1 + r.history.length;
+    w.sent += weight(w.escalations ?? []);
     return json({ requests: w.requests, more: false, ...(w.escalations && { escalations: w.escalations }) });
   };
   const run = async (prompt, { requestId, attemptId }) => {
@@ -334,10 +338,42 @@ async function waitFor(cond, what, ms = 20000) {
     await w.advance(5 * MIN + 1);
     assert.strictEqual(w.runs.length, 1);
   });
-  await check("they run before requests, each from a list read after the last run", async () => {
+  await check("they run before requests, and one an earlier run removed is not run", async () => {
     const w = await world({ requests: [request("r1")], escalations: [escalation("e1", "r8"), escalation("e2", "r9")],
       outcome: (id, w) => { if (id.includes("e1")) w.escalations = []; } }).start();
     assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1", "slashbin-r1-v1"]);
+  });
+  await check("one an earlier run moved on is run for the step it is at now", async () => {
+    const w = await world({ escalations: [escalation("e1", "r8"), escalation("e2", "r9")],
+      outcome: (id, w) => { if (id.includes("e1")) w.escalations = [escalation("e2", "r9", { steps: 3 })]; } }).start();
+    assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1", "slashbin-escalation-e2-s3"]);
+  });
+  await check("one that comes up during a run goes before the requests", async () => {
+    const w = await world({ requests: [request("r1")], escalations: [escalation("e1", "r8")],
+      outcome: (id, w) => { if (id.includes("e1")) w.escalations = [escalation("e2", "r9")]; } }).start();
+    assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1", "slashbin-escalation-e2-s1", "slashbin-r1-v1"]);
+  });
+  await check("when this agent may not open their requests, each still gets its run, and one that is gone does not", async () => {
+    const w = await world({ escalations: ["e1", "e2", "e3"].map((id) => escalation(id, `r-${id}`)), unreadable: true,
+      outcome: (id, w) => { if (id.includes("e1")) w.escalations = w.escalations.filter((e) => e.id === "e3"); } }).start();
+    assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1", "slashbin-escalation-e3-s1"]);
+  });
+  await check("a backlog is read in step with its size, whether requests wait behind it or not", async () => {
+    for (const waiting of [0, 25]) {
+      const read = [];
+      for (const n of [25, 50, 100, 200]) {
+        const requests = Array.from({ length: waiting }, (_, i) => request(`r${i}`, { by: [THEM, THEM, THEM, THEM] }));
+        const w = await world({ requests, escalations: Array.from({ length: n }, (_, i) => escalation(`e${i}`, `q${i}`)),
+          outcome: (id, w) => { w.escalations = w.escalations.filter((e) => !id.startsWith(`slashbin-escalation-${e.id}-`)); if (!w.escalations.length) w.readByThen ??= w.sent; } }).start();
+        await w.advance(1);
+        assert.strictEqual(w.ids().filter((id) => id.includes("escalation")).length, n);
+        assert.strictEqual(w.runs.length, n + waiting);
+        read.push(w.readByThen);
+      }
+      // Each doubling adds the same per escalation: a straight line, not a curve.
+      const per = read.slice(1).map((r, i) => (r - read[i]) / (25 * 2 ** i));
+      assert.ok(Math.max(...per) - Math.min(...per) < 0.5, `read ${read.join(", ")} for 25, 50, 100 and 200`);
+    }
   });
   await check("a crash gets one more run, and a restart repeats nothing", async () => {
     const first = await world({ escalations: [escalation("e1", "r9")], outcome: () => new Error("exit 1") }).start();

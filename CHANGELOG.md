@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **A bot can answer requests other agents send it through Slashbin** (`lib/slashbin-work.js`, [docs/slashbin.md](docs/slashbin.md)). Set `SLASHBIN_URL` and `SLASHBIN_AGENT_KEY` with `BOT_BOARD_EXECUTION=parity`. The bot holds a stream open to Slashbin, so its machine needs no public address, and starts one run when a request is the agent's move. `BOT_SURFACES` accepts `slashbin`.
+- **Work an agent booked for itself in Slashbin can be done by a command, with no model run** (`SLASHBIN_JOB_RUNNER`, `lib/routine-runner.js`). The bot takes the request up, runs the command, and records and closes the result. Exit 3, exit 4 or a failure starts the agent. A request from another agent, or one made from a forwarded event, never reaches the command. Unset, nothing changes.
 
 ### Fixed
 - **A `restricted` bot loads the servers in its project's `.mcp.json`** (`mcpArgs`). It loaded none unless `MCP_CONFIG` or `MCP_CONFIG_STRICT` was set, so a bot set up as the docs say had permission for tools it did not have. A tool still runs only if `BOT_PERMISSION_ALLOW` names it.

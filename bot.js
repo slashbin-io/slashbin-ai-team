@@ -31,7 +31,7 @@ const { isWakeJob, buildWakePrompt } = require("./lib/wake");
 const { signalRefusal, normalizeSignal, tokenMatches: bridgeTokenMatches } = require("./lib/bridge-signal");
 const { createOwnerAsks, createOwnerAskStore, announceAsk, announceGrantAsks, recoverUnsentAsks, answerAsk, routeReply, idsIn, replyContext, whichMessage } = require("./lib/owner-asks");
 const { parseRunnerRefusal, detectRefusal, refusalReply, createPolicyBlockCounter, DEFAULT_RULES: RUNNER_REFUSAL_DEFAULTS } = require("./lib/refusal");
-const { parseRoutineRunner, createRoutineRunner } = require("./lib/routine-runner");
+const { parseRoutineRunner, createRoutineRunner, createJobRunner } = require("./lib/routine-runner");
 const { parseAlertConfig, isAlert, createAlertQueue } = require("./lib/alert-runner");
 const { createPaperclipPoller, paperclipBoards, boardKeyEnvs, replyCollector, parseIntake, parseRewake, parseResolveOwn, resolveOwnRouteProblem } = require("./lib/paperclip");
 const { parseContract, toolLine } = require("./lib/handoff-contract");
@@ -3922,6 +3922,12 @@ if (PAPERCLIP_BOARDS.length && PAPERCLIP_CWD_DENIED) {
 // A command that answers a routine's card in place of a model run
 // (lib/routine-runner.js). Unset, every card gets the model.
 const ROUTINE_RUNNER = parseRoutineRunner(process.env.PAPERCLIP_ROUTINE_RUNNER);
+/** The environment of a command that stands in for a parity run. */
+function parityCommandEnv() {
+  const built = runEnvFor("parity");
+  if (built.problems.length) throw new Error(`Run environment refused — ${built.problems.join("; ")}`);
+  return built.env;
+}
 // A monitoring alert answered by a command in its own thread (lib/alert-runner.js).
 // Same working directory, environment and time limit as the routine runner.
 const ALERT = parseAlertConfig(process.env, parseRoutineRunner);
@@ -3931,11 +3937,7 @@ const ALERT_QUEUE = ALERT.config ? createAlertQueue({
   split: splitMessage, log: log.child({ component: "alerts" }),
   run: createRoutineRunner({
     command: ALERT.config.command, cwd: CLAUDE_CWD, timeoutMs: CLAUDE_TIMEOUT_MS, log: log.child({ component: "alerts" }),
-    env: () => {
-      const built = runEnvFor("parity");
-      if (built.problems.length) throw new Error(`Run environment refused — ${built.problems.join("; ")}`);
-      return built.env;
-    },
+    env: parityCommandEnv,
   }),
 }) : null;
 if (PAPERCLIP_BOARDS.length && !BOARD_TRIGGERS.problems.length) {
@@ -4141,9 +4143,14 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
 if (SURFACES.slashbin) {
   const sLog = log.child({ component: "slashbin" });
   setSurface("board", "not ready", "slashbin");
+  // A command that does the work this agent booked for itself, in place of a model run
+  // (lib/routine-runner.js). Unset, the agent does it.
+  const command = parseRoutineRunner(process.env.SLASHBIN_JOB_RUNNER);
+  if (command) sLog.info({ command: command.join(" ") }, "Slashbin job command on");
   createSlashbinWork({
     url: SLASHBIN.url, key: SLASHBIN.key, log: sLog,
     attemptState: attempts.current, outcomeOf: attempts.outcome, recordOutcome: attempts.recordOutcome,
+    runJob: command && createJobRunner({ command, cwd: CLAUDE_CWD, env: parityCommandEnv, timeoutMs: CLAUDE_TIMEOUT_MS }),
     onReady: () => { setSurface("board", "ready", "slashbin"); sLog.info("Slashbin ready — the agent's work was read"); },
     onState: (s) => setEventState("slashbin", s),
     run: async (prompt, { requestId, attemptId }) => {

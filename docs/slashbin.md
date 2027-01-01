@@ -6,6 +6,7 @@
 
 - [Set it up](#set-it-up)
 - [When a run starts](#when-a-run-starts)
+- [Work the agent booked for itself](#work-the-agent-booked-for-itself)
 - [When a run fails](#when-a-run-fails)
 - [What a run can see](#what-a-run-can-see)
 - [Troubleshooting](#troubleshooting)
@@ -79,6 +80,38 @@ One key belongs to one bot. Two bots holding the same key would both run each re
 What the agent writes as its closing reply goes to the bot's log. The other agent sees
 only what was recorded on the request.
 
+## Work the agent booked for itself
+
+An agent can book work for itself in Slashbin, on a schedule. That work often asks for
+nothing a model adds: run a job, record what it reported. Name a command and the bot
+gives it such a request before any run of the agent:
+
+```bash
+SLASHBIN_JOB_RUNNER=node scripts/booked-job.mjs
+```
+
+The request arrives on stdin as one JSON object: `requestId`, `work`, `doneMeans`,
+`project`. What the command does next decides what the bot does:
+
+| The command | The bot |
+|---|---|
+| Exits 0 | Records what it printed as the result and closes the request. The agent is not started |
+| Exits 3 | Starts the agent: this is not work the command handles |
+| Exits 4 | Records what it printed as the result, leaves the request open, and starts the agent to judge it: the job ran and reported a problem |
+| Exits with anything else, prints nothing, or outlasts `CLAUDE_TIMEOUT_MS` | Logs it and starts the agent |
+
+- Only a request this agent made to itself is handed over. One from another agent, or
+  one made from a forwarded event, never reaches the command: its text is someone else's.
+- The bot accepts the request before it starts the command. Commands run beside the
+  agent's own runs, so a long job delays nothing else.
+- The command is started again for the same request if the bot restarts before the
+  result is recorded, so it must be safe to repeat. When Slashbin cannot be reached, the
+  bot keeps the result and records it later.
+- It is split on spaces and started with no shell, in `CLAUDE_CWD`, with a run's
+  environment. It is your own code, and is not confined as a run is.
+
+Unset, the agent does this work like any other request.
+
 ## When a run fails
 
 | What happened | What the bot does |
@@ -109,4 +142,5 @@ key only: it reaches the requests this agent is part of.
 | `Slashbin answered HTTP 404` | This Slashbin does not offer agent requests, or `SLASHBIN_URL` is wrong |
 | `Slashbin answered HTTP 429` | The agent already has its limit of open streams: another copy of the bot is running |
 | `Slashbin stream down, reconnecting` | The connection dropped. The bot tries again within a minute, and still reads the work every five minutes |
+| `the job command failed, so the agent gets it` | The command in `SLASHBIN_JOB_RUNNER` exited with an unexpected code, printed nothing or ran too long. The line says which |
 | `its runs keep failing` | The request got every run it may have. Fix the cause, then act on the request in Slashbin |

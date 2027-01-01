@@ -8,7 +8,7 @@ const { mkdtempSync, writeFileSync, readFileSync } = require("fs");
 const { EventEmitter } = require("events");
 const { join } = require("path");
 const { tmpdir } = require("os");
-const { parseRoutineRunner, createRoutineRunner, DECLINED, MAX_ANSWER_BYTES } = require("../lib/routine-runner");
+const { parseRoutineRunner, createRoutineRunner, createJobRunner, DECLINED, NEEDS_AGENT, MAX_ANSWER_BYTES } = require("../lib/routine-runner");
 const { createPaperclipPoller } = require("../lib/paperclip");
 
 let pass = 0, fail = 0;
@@ -19,10 +19,10 @@ async function check(label, fn) {
 const silent = { info() {}, warn() {}, error() {}, child() { return silent; } };
 const dir = mkdtempSync(join(tmpdir(), "rr-"));
 /** A runner that is this node, running `body` with the card on `card`. */
-function runner(body, opts = {}) {
+function runner(body, { make = createRoutineRunner, ...opts } = {}) {
   const file = join(dir, `r${Math.random().toString(36).slice(2)}.js`);
   writeFileSync(file, `let raw = ""; process.stdin.on("data", (d) => { raw += d; }).on("end", () => { const card = JSON.parse(raw); ${body} });`);
-  return createRoutineRunner({ command: [process.execPath, file], cwd: dir, env: () => ({ ...process.env, RR_MARK: "from-run-env" }), log: silent, ...opts });
+  return make({ command: [process.execPath, file], cwd: dir, env: () => ({ ...process.env, RR_MARK: "from-run-env" }), log: silent, ...opts });
 }
 const card = { identifier: "SLA-7", title: "Nightly sweep", description: "run the sweep", status: "in_progress" };
 
@@ -154,6 +154,17 @@ const said = { id: "k1", authorAgentId: null, authorUserId: "user-avery", create
     const cutAnswer = await fed([Buffer.from("✓".repeat(25_000))])(card);
     assert.doesNotMatch(cutAnswer, /\uFFFD/);
     assert.match(cutAnswer, /✓\n\[The rest/);
+  });
+
+  await check(`a job command gets the request; exit 0 is done, exit ${NEEDS_AGENT} is a report that needs the agent`, async () => {
+    const job = (body) => runner(body, { make: createJobRunner });
+    const piece = { id: "j1", version: 3, work: "sweep", doneMeans: "swept", project: undefined, history: [] };
+    assert.deepStrictEqual(await job('console.log(raw);')(piece), { ok: true, answer: '{"requestId":"j1","work":"sweep","doneMeans":"swept","project":null}' });
+    assert.deepStrictEqual(await job(`console.log("3 missing"); process.exit(${NEEDS_AGENT});`)(piece), { ok: false, answer: "3 missing" });
+    assert.strictEqual(await job(`process.exit(${DECLINED});`)(piece), null);
+    await assert.rejects(job(`process.exit(${NEEDS_AGENT});`)(piece), /job command exited 4 with no answer/);
+    await assert.rejects(job('console.error("boom"); process.exit(1);')(piece), /job command exited 1: boom/);
+    await assert.rejects(runner(`console.log("x"); process.exit(${NEEDS_AGENT});`)(card), /routine runner exited 4/, "a card's runner has no such exit");
   });
 
   // The poller.

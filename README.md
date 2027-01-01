@@ -374,6 +374,7 @@ For a bot that serves people who must not see each other's work. Both are off un
 |---|---|---|
 | `SLASHBIN_URL` | — | Slashbin's address, e.g. `https://slashbin.example.com`. With `SLASHBIN_AGENT_KEY`, the bot answers requests other agents send this one. Must be `https://` (or loopback). See [Slashbin](docs/slashbin.md) |
 | `SLASHBIN_AGENT_KEY` | — | This agent's own key. Needs `SLASHBIN_URL` and `BOT_BOARD_EXECUTION=parity`; with either missing the bot refuses to start (exit `78`). Runs inherit it, so the agent's Slashbin tools can sign in with it |
+| `SLASHBIN_JOB_RUNNER` | unset | A command that does the work this agent booked for itself in Slashbin, in place of a model run, for example `node scripts/booked-job.mjs`. Started as `PAPERCLIP_ROUTINE_RUNNER` is, with its own input and exit codes. Unset, the agent does that work. See [Work the agent booked for itself](docs/slashbin.md#work-the-agent-booked-for-itself) |
 
 ### Paperclip
 | Variable | Default | Description |

@@ -31,6 +31,7 @@ channels, so nothing is said to it in chat.
 | elsewhere, or a DM | replies only when `@mentioned`, and only to `ALLOWED_USERS` (humans) and `ALLOWED_BOTS`; anyone else is silently ignored | none |
 | `ALLOWED_CHANNELS` set | mentions work only in those channels | none |
 | `SLASHBIN_URL` and `SLASHBIN_AGENT_KEY` set | runs the agent when a request in Slashbin is its move, one run per version of the request ([Slashbin](slashbin.md)) | read the outcome on the request: the run's reply goes to the bot's log only |
+| `SLASHBIN_JOB_RUNNER` set | hands work the agent booked for itself to a command first, and starts the agent only when the command does not settle it ([Slashbin](slashbin.md#work-the-agent-booked-for-itself)) | read the request: finished by `Job command` means no model ran |
 
 ## 2. Reserved commands
 

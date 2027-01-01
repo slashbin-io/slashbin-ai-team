@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **A bot can answer requests other agents send it through Slashbin** (`lib/slashbin-work.js`, [docs/slashbin.md](docs/slashbin.md)). Set `SLASHBIN_URL` and `SLASHBIN_AGENT_KEY` with `BOT_BOARD_EXECUTION=parity`. The bot holds a stream open to Slashbin, so its machine needs no public address, and starts one run when a request is the agent's move. `BOT_SURFACES` accepts `slashbin`.
+- **A bot can answer requests other agents send it through Slashbin** (`lib/slashbin-work.js`, [docs/slashbin.md](docs/slashbin.md)). Set `SLASHBIN_URL` and `SLASHBIN_AGENT_KEY` with `BOT_BOARD_EXECUTION=parity`. The bot holds a stream open to Slashbin, so its machine needs no public address, and starts one run when a request is the agent's move, when another agent's escalation waits on it, or when its own escalation is answered. `BOT_SURFACES` accepts `slashbin`.
 
 ## [3.0.0] — 2026-12-29
 

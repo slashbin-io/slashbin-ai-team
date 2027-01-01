@@ -22,6 +22,7 @@ async function check(label, fn) {
   catch (e) { console.log(`  FAIL ${label}\n       ${e.message}`); fail++; }
 }
 
+const MY_SEAT = "seat-me";
 const ME = { id: "agent-me", name: "Me" }, THEM = { id: "agent-them", name: "Them" };
 const MIN = 60000;
 
@@ -30,12 +31,18 @@ function request(id, { state = "requested", waitingOn = "recipient", from = THEM
   return { id, state, waitingOn, from, to, version: by.length, history: by.map((who) => ({ by: who })) };
 }
 
+/** An escalation on request `requestId`, as the list shows it, after `steps` steps. */
+function escalation(id, requestId, { state = "asked", key = MY_SEAT, kind = "agent", steps = 1 } = {}) {
+  return { id, requestId, state, with: { kind, key, name: "Someone" }, what: "SECRET QUESTION", answer: state === "answered" ? { text: "SECRET ANSWER", by: "Someone" } : null,
+    steps: Array.from({ length: steps }, () => ({ action: "asked" })) };
+}
+
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
 
 /** The module on a fake clock, with a server whose stream and work list the test sets. */
-function world({ requests = [], attempts = {}, saved = {}, at = 1_000_000, outcome = () => {}, open = () => 200, ...options } = {}) {
+function world({ requests = [], escalations, seat = MY_SEAT, attempts = {}, saved = {}, at = 1_000_000, outcome = () => {}, open = () => 200, ...options } = {}) {
   // `attempts` and `saved` are what is on disk: a second world given them is the same bot restarted.
-  const w = { requests, attempts, saved, runs: [], follows: [], logs: [], states: [], ready: 0, lists: 0, sent: 0, opens: 0, now: at, broken: false };
+  const w = { requests, escalations, seat, attempts, saved, runs: [], follows: [], logs: [], states: [], ready: 0, lists: 0, sent: 0, opens: 0, now: at, broken: false };
   let timers = [], nextId = 1, push = null;
   const setTimer = (fn, ms) => { const t = { id: nextId++, fn, at: w.now + ms }; timers.push(t); return t.id; };
   const clearTimer = (id) => { timers = timers.filter((t) => t.id !== id); };
@@ -66,7 +73,7 @@ function world({ requests = [], attempts = {}, saved = {}, at = 1_000_000, outco
     }
     if (w.broken) return { ok: false, status: 503, headers: new Headers(), text: async () => "" };
     const { name, arguments: args } = JSON.parse(init.body).params;
-    if (name === "who_am_i") return json({ agent: ME });
+    if (name === "who_am_i") return json({ agent: ME, registryActor: w.seat && { key: w.seat, status: "live" } });
     if (name === "get_request") {
       const one = w.requests.find((r) => r.id === args.requestId && !w.unreadable);
       if (one) w.sent += 1 + one.history.length;
@@ -75,7 +82,7 @@ function world({ requests = [], attempts = {}, saved = {}, at = 1_000_000, outco
     }
     w.lists++;
     for (const r of w.requests) w.sent += 1 + r.history.length;
-    return json({ requests: w.requests, more: false });
+    return json({ requests: w.requests, more: false, ...(w.escalations && { escalations: w.escalations }) });
   };
   const run = async (prompt, { requestId, attemptId }) => {
     // As lib/attempts.js: an attempt launches once, and one launched already is only followed.
@@ -117,7 +124,7 @@ function world({ requests = [], attempts = {}, saved = {}, at = 1_000_000, outco
 }
 const refusal = (kind, resetAtMs = null, exitCode = 1) => Object.assign(new Error("refused"), { exitCode, refusal: { kind, reason: kind, resetAtMs } });
 /** The same bot after a restart: what was on disk is kept, all else is new. */
-const restart = (w, more = {}) => world({ requests: w.requests, attempts: w.attempts, saved: w.saved, at: w.now, ...more }).start();
+const restart = (w, more = {}) => world({ requests: w.requests, escalations: w.escalations, attempts: w.attempts, saved: w.saved, at: w.now, ...more }).start();
 
 
 /** A clean env, and bot.js run until it exits or `until(output)` holds. */
@@ -285,6 +292,64 @@ async function waitFor(cond, what, ms = 20000) {
   });
   await check("an id that is not a plain id is never used", async () => {
     const w = await world({ requests: [request("../r1")] }).start();
+    assert.strictEqual(w.runs.length, 0);
+  });
+
+  console.log("\nEscalations");
+  const mine = (state = "accepted") => request("r1", { state, by: [THEM, ME] });
+  await check("one that waits on this agent gets one run, in the request's session, with nothing quoted", async () => {
+    const w = await world({ escalations: [escalation("e1", "r9")] }).start();
+    await w.advance(60 * MIN);
+    assert.deepStrictEqual(w.runs.map((r) => [r.attemptId, r.requestId]), [["slashbin-escalation-e1-s1", "r9"]]);
+    assert.match(w.runs[0].prompt, /e1.*r9[^]*answer_escalation[^]*pass_up_escalation/);
+    assert.ok(!/SECRET/.test(w.runs[0].prompt));
+  });
+  await check("one this agent asked runs nothing until it is answered, and then once", async () => {
+    const w = await world({ requests: [mine()], escalations: [escalation("e1", "r1", { key: "seat-boss" })] }).start();
+    await w.advance(20 * MIN);
+    assert.strictEqual(w.runs.length, 0);
+    w.escalations = [escalation("e1", "r1", { key: "seat-boss", state: "answered", steps: 2 })];
+    await w.advance(5 * MIN + 1);
+    assert.deepStrictEqual(w.runs.map((r) => [r.attemptId, r.requestId]), [["slashbin-escalation-e1-s2", "r1"]]);
+    assert.match(w.runs[0].prompt, /was answered[^]*picked_up[^]*carry on[^]*not_settled/);
+    assert.ok(!/SECRET/.test(w.runs[0].prompt));
+    await w.advance(60 * MIN);
+    assert.strictEqual(w.runs.length, 1);
+  });
+  await check("an answer that did not settle it is a new turn for the one who answered", async () => {
+    const w = await world({ escalations: [escalation("e1", "r9")] }).start();
+    w.escalations = [escalation("e1", "r9", { steps: 3 })];
+    await w.advance(5 * MIN + 1);
+    assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1", "slashbin-escalation-e1-s3"]);
+  });
+  await check("one that waits for a person, for another seat, or while this agent has no seat, runs nothing", async () => {
+    for (const [one, seat] of [[{ kind: "person" }], [{ key: "seat-boss" }], [{}, null], [{ key: null }, null]]) {
+      const w = await world({ escalations: [escalation("e1", "r9", one)], ...(seat === null && { seat }) }).start();
+      assert.strictEqual(w.runs.length, 0, JSON.stringify(one));
+    }
+  });
+  await check("a seat given while the bot runs is used", async () => {
+    const w = await world({ escalations: [escalation("e1", "r9")], seat: null }).start();
+    w.seat = MY_SEAT;
+    await w.advance(5 * MIN + 1);
+    assert.strictEqual(w.runs.length, 1);
+  });
+  await check("they run before requests, each from a list read after the last run", async () => {
+    const w = await world({ requests: [request("r1")], escalations: [escalation("e1", "r8"), escalation("e2", "r9")],
+      outcome: (id, w) => { if (id.includes("e1")) w.escalations = []; } }).start();
+    assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1", "slashbin-r1-v1"]);
+  });
+  await check("a crash gets one more run, and a restart repeats nothing", async () => {
+    const first = await world({ escalations: [escalation("e1", "r9")], outcome: () => new Error("exit 1") }).start();
+    first.work.stop();
+    const w = await restart(first);
+    await w.advance(14 * MIN);
+    assert.strictEqual(w.runs.length, 0);
+    await w.advance(24 * 60 * MIN);
+    assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1-2"]);
+  });
+  await check("an id that is not a plain id is never used", async () => {
+    const w = await world({ escalations: [escalation("../e1", "r9"), escalation("e1", "../r9")] }).start();
     assert.strictEqual(w.runs.length, 0);
   });
 

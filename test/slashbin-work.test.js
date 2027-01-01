@@ -75,18 +75,22 @@ function world({ requests = [], escalations, seat = MY_SEAT, attempts = {}, save
     if (w.broken) return { ok: false, status: 503, headers: new Headers(), text: async () => "" };
     const { name, arguments: args } = JSON.parse(init.body).params;
     if (name === "who_am_i") return json({ agent: ME, registryActor: w.seat && { key: w.seat, status: "live" } });
+    const refused = (text) => ({ ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+      text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text }] } }) });
     if (name === "get_request") {
-      const about = (w.escalations ?? []).filter((e) => e.requestId === args.requestId);
-      const known = w.requests.find((r) => r.id === args.requestId) ?? (about.length || w.escalations ? { id: args.requestId, version: 1, history: [] } : null);
-      const one = w.unreadable ? null : known;
-      if (one) w.sent += 1 + one.history.length + weight(about);
-      return one ? json({ ...one, escalations: about }) : { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
-        text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "No such request." }] } }) };
+      const one = w.unreadable ? null : w.requests.find((r) => r.id === args.requestId);
+      if (one) w.sent += 1 + one.history.length;
+      return one ? json(one) : refused("No such request.");
+    }
+    if (name === "get_escalation") {
+      const one = (w.escalations ?? []).find((e) => e.id === args.escalationId);
+      if (one) w.sent += weight([one]);
+      return one ? json(one) : refused("No such escalation.");
     }
     w.lists++;
     for (const r of w.requests) w.sent += 1 + r.history.length;
     w.sent += weight(w.escalations ?? []);
-    return json({ requests: w.requests, more: false, ...(w.escalations && { escalations: w.escalations }) });
+    return json({ requests: w.requests, more: false, ...(w.escalations && { escalations: w.escalations.filter((e) => !w.onlyById?.includes(e.id)) }) });
   };
   const run = async (prompt, { requestId, attemptId }) => {
     // As lib/attempts.js: an attempt launches once, and one launched already is only followed.
@@ -353,12 +357,19 @@ async function waitFor(cond, what, ms = 20000) {
       outcome: (id, w) => { if (id.includes("e1")) w.escalations = [escalation("e2", "r9")]; } }).start();
     assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1", "slashbin-escalation-e2-s1", "slashbin-r1-v1"]);
   });
-  await check("when this agent may not open their requests, each still gets its run, and one that is gone does not", async () => {
-    const w = await world({ escalations: ["e1", "e2", "e3"].map((id) => escalation(id, `r-${id}`)), unreadable: true,
+  await check("one is read again by its own id, since this agent may not be allowed to open the request it is about", async () => {
+    const w = await world({ escalations: ["e1", "e2", "e3"].map((id) => escalation(id, `not-open-to-me-${id}`)),
       outcome: (id, w) => { if (id.includes("e1")) w.escalations = w.escalations.filter((e) => e.id === "e3"); } }).start();
     assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1", "slashbin-escalation-e3-s1"]);
   });
+  await check("one that was answered by this agent meanwhile is not run again", async () => {
+    const w = await world({ escalations: [escalation("e1", "r8"), escalation("e2", "r9")],
+      // By id it can still be read once answered; the list no longer holds it.
+      outcome: (id, w) => { if (id.includes("e1")) { const [, e2] = w.escalations; e2.state = "answered"; e2.steps.push({ action: "answered" }); w.onlyById = ["e2"]; } } }).start();
+    assert.deepStrictEqual(w.ids(), ["slashbin-escalation-e1-s1"]);
+  });
   await check("a backlog is read in step with its size, whether requests wait behind it or not", async () => {
+    // None of the requests the escalations are about can be opened by this agent here; those waiting can.
     for (const waiting of [0, 25]) {
       const read = [];
       for (const n of [25, 50, 100, 200]) {

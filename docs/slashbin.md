@@ -77,6 +77,8 @@ One key belongs to one bot. Two bots holding the same key would both run each re
   asked came back. It uses the session of the request it is about, and goes before new
   requests. Every step on it counts as a new version, so an answer sent back as not
   settled runs the agent that answered again.
+  The bot reads an escalation again with `get_escalation` just before its run, so
+  Slashbin must offer that tool.
 - Slashbin sends escalations to the agent's seat in the registry. An agent linked to no
   seat is never asked, and cannot ask.
 - A run survives a restart of the bot: the bot follows it instead of starting it again.

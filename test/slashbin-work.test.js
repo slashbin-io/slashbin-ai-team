@@ -576,20 +576,23 @@ async function waitFor(cond, what, ms = 20000) {
       assert.deepStrictEqual(w.ids(), ["slashbin-wake-41"], JSON.stringify(change));
     }
   });
-  await check("one that still stands on work waiting for the other agent is run from the next list", async () => {
+  await check("one on work waiting for the other agent is run in the same pass", async () => {
     const w = await world({ requests: [mine(), request("r2", { state: "needs_input", waitingOn: "sender", by: [THEM, ME] })],
       wakes: [wake("41", "r1"), wake("42", "r2", "decision_answered")] }).start();
     assert.deepStrictEqual(w.ids(), ["slashbin-wake-41", "slashbin-wake-42"]);
   });
-  await check("a backlog of them is read in step with its size", async () => {
-    const read = [];
-    for (const n of [25, 50, 100, 200]) {
-      const w = await world({ requests: Array.from({ length: n }, (_, i) => request(`r${i}`, { state: "accepted", by: [THEM, ME] })), wakes: Array.from({ length: n }, (_, i) => wake(String(i), `r${i}`)) }).start();
-      await w.advance(1);
-      assert.strictEqual(w.runs.length, n);
-      read.push(w.sent / n);
+  await check("a backlog of them is read in step with its size, in every state they stand in", async () => {
+    for (const [reason, state] of [["blocker_finished", "accepted"], ["decision_answered", "accepted"], ["decision_answered", "needs_input"], ["decision_answered", "returned"]]) {
+      const waitingOn = state === "accepted" ? "recipient" : "sender", read = [];
+      for (const n of [25, 50, 100, 200]) {
+        const w = await world({ requests: Array.from({ length: n }, (_, i) => request(`r${i}`, { state, waitingOn, by: [THEM, ME] })), wakes: Array.from({ length: n }, (_, i) => wake(String(i), `r${i}`, reason)) }).start();
+        await w.advance(1);
+        assert.strictEqual(w.runs.length, n);
+        assert.ok(w.lists <= 3, `${state}, ${n} wakes: the list was read ${w.lists} times`);
+        read.push(w.sent / n);
+      }
+      assert.ok(Math.max(...read) - Math.min(...read) < 0.5, `${state}, read per wake: ${read.join(", ")}`);
     }
-    assert.ok(Math.max(...read) - Math.min(...read) < 0.5, `read per wake: ${read.join(", ")}`);
   });
   await check("a crash gets one more run, and a restart repeats nothing", async () => {
     const first = await world({ requests: [mine()], wakes: [wake("41", "r1")], outcome: () => new Error("exit 1") }).start();

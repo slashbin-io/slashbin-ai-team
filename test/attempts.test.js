@@ -204,6 +204,24 @@ check("stop, alive and current follow an attempt to its fresh successor", async 
   assert.strictEqual(r.child.exit.cause, "stopped");
 });
 
+check("a stop that comes while the run is still starting stops it, and it is recorded as stopped", async () => {
+  // Each preload holds the worker for 400 ms at one point of its start.
+  const held = (name, code) => {
+    const file = join(root, `${name}.js`);
+    writeFileSync(file, `const fs = require("fs"); const hold = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);\n${code}\n`);
+    return { NODE_OPTIONS: `--require ${file}` };
+  };
+  for (const [name, env] of [
+    ["before-it-names-its-group", held("before", "hold();")],
+    ["just-after", held("after", "const rename = fs.renameSync; fs.renameSync = (a, b) => { rename(a, b); if (b.endsWith('started.json')) hold(); };")],
+  ]) {
+    const a = fresh(), p = closed(a.run(name, spec(join(root, name), 30, env)));
+    assert.ok(await until(() => a.state(name).phase !== "none"));
+    assert.strictEqual(a.stop(name), true, name);
+    assert.strictEqual((await p).child.exit?.cause, "stopped", name);
+  }
+});
+
 check("a launch the gate refuses runs nothing and ends with that error, marked launchRefused; a passing gate launches once", async () => {
   const a = fresh(), count = join(root, "c13");
   let asked = 0;

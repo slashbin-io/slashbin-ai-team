@@ -178,7 +178,7 @@ function board(tasks) {
       if (r?.on === "comments" && r.of === decodeURIComponent(m[1]) && --r.nth === 0) { delete state.afterRead; r.f(i); }
       return v;
     }
-    if (m[2] === "/runs") return ok(runs.get(i.id));
+    if (m[2] === "/runs") return ok(runs.get(i.id).map((r) => ({ contextIssueId: i.id, ...r }))); // as the board: every run names its task, or null
     return { ok: false, status: 404, text: async () => "" };
   };
   // Blocking a task that is already blocked changes no status string: Paperclip
@@ -1796,6 +1796,57 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     await poller(b, async () => assert.fail("ran again"), { stateFile, attempts: att }).tick();
     assert.strictEqual(b.writes.filter((x) => x.body.comment?.includes(id)).length, 1, "never twice");
   });
+
+  // A late answer goes out under a run the board takes, or is given up once.
+  // `lost`: the board lost the run mid-work, so the bot forgot it (deferLost);
+  // otherwise the bot restarts still holding r1. `listed`: what the board lists then.
+  const one = (id, over = {}) => ({ ...run(id)[0], status: "succeeded", ...over });
+  for (const [what, lost, listed, want] of [
+    ["forgotten run, still listed", true, [one("r1", { status: "failed" })], ["r1"]],
+    ["forgotten run; the newest is cancelled, an older one finished", true, [one("r3", { status: "cancelled" }), one("r2")], ["r2"]],
+    ["forgotten run; another seat's is newer", true, [one("r4", { agentId: "agent-po" }), one("r2")], ["r2"]],
+    ["forgotten run; the newest is listed by an activity entry alone", true, [one("r5", { contextIssueId: null }), one("r2")], ["r2"]],
+    ["forgotten run, none left", true, [], []],
+    ["held run, a newer one beside it", false, [one("r2"), one("r1")], ["r1"]],
+    ["held run cancelled", false, [one("r2"), one("r1", { status: "cancelled" })], ["r2"]],
+    ["held run no longer listed, a replacement is", false, [one("r2")], ["r2"]],
+    ["held run no longer listed, none left", false, [], []],
+  ]) {
+    await check(`a late answer, its card closed since (${what}) — posted once or given up once, never retried`, async () => {
+      const b = board([task("t-1", { runs: run("r1") })]);
+      const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
+      const att = fakeAttempts();
+      let id;
+      const first = poller(b, async (p, i, o) => {
+        id = o.attemptId;
+        att.phases[id] = { phase: "running" };
+        if (!lost) return new Promise(() => {}); // the bot dies mid-run
+        b.recover("t-1", "r1", { hold: true });
+        await new Promise((r) => setTimeout(r, 60));
+        att.phases[id] = { phase: "finished", exit: { code: 0, cause: null } };
+        return "sent";
+      }, { watchMs: lost ? 10 : 1e6, stateFile, attempts: lost ? att : fakeAttempts() }).tick();
+      if (lost) await first; else await new Promise((r) => setTimeout(r, 20));
+      assert.strictEqual(b.writes.length, 0, "nothing posted yet: the answer waits");
+      att.phases[id] = { phase: "finished", exit: { code: 0, cause: null } };
+      b.runs.set("t-1", listed);
+      // The model's own close, as the seat: the card leaves the inbox, done.
+      b.setStatus("t-1", "done", { actorType: "agent", actorId: ME.id }, {});
+      const asked = [], errors = [];
+      const log = { ...silent, error: (o, m) => errors.push(m ?? o) };
+      log.child = () => log;
+      const again = () => poller(b, async () => "sent", { stateFile, attempts: att, log,
+        fetch: async (u, init) => { if (init?.method === "POST" && String(u).endsWith("/comments")) asked.push(init.headers["x-paperclip-run-id"]); return b.fetch(u, init); } });
+      const p = again();
+      await p.tick(); await p.tick();
+      await again().tick(); // after a restart
+      assert.deepStrictEqual(asked, want, "one post under a run the board takes, or none");
+      assert.strictEqual(b.writes.filter((x) => x.body.comment?.includes(id)).length, want.length);
+      assert.strictEqual(errors.filter((m) => /answer not posted/.test(m)).length, want.length ? 0 : 1, "told once when it is given up");
+      assert.strictEqual(att.current(id).phase, "finished", "the attempt's record is kept");
+      assert.strictEqual(b.issues.get("t-1").status, "done", "the close stands");
+    });
+  }
 
   await check("the board loses the run and the worker ends before the watch looks — still reconciled, and answered once under the new run", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);

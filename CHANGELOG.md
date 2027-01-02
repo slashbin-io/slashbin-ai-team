@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A late answer is no longer refused by Paperclip forever** (`deliverOutside`, `lib/paperclip.js`). When Paperclip lost a run and its task then left the bot's inbox, the bot posted the saved answer with no run named. Paperclip refused it, and the bot tried again on every poll. It now posts under its latest run on that task, and logs one error and stops if it has none.
+
 ## [3.1.0] — 2027-01-01
 
 Nothing changes on a bot until `SLASHBIN_URL` and `SLASHBIN_AGENT_KEY` are set, except the two fixes below.

@@ -31,7 +31,7 @@ const { isWakeJob, buildWakePrompt } = require("./lib/wake");
 const { signalRefusal, normalizeSignal, tokenMatches: bridgeTokenMatches } = require("./lib/bridge-signal");
 const { createOwnerAsks, createOwnerAskStore, announceAsk, announceGrantAsks, recoverUnsentAsks, answerAsk, routeReply, idsIn, replyContext, whichMessage } = require("./lib/owner-asks");
 const { parseRunnerRefusal, detectRefusal, refusalReply, createPolicyBlockCounter, DEFAULT_RULES: RUNNER_REFUSAL_DEFAULTS } = require("./lib/refusal");
-const { parseRoutineRunner, createRoutineRunner } = require("./lib/routine-runner");
+const { parseRoutineRunner, createRoutineRunner, createJobRunner } = require("./lib/routine-runner");
 const { parseAlertConfig, isAlert, createAlertQueue } = require("./lib/alert-runner");
 const { createPaperclipPoller, paperclipBoards, boardKeyEnvs, replyCollector, parseIntake, parseRewake, parseResolveOwn, resolveOwnRouteProblem } = require("./lib/paperclip");
 const { parseContract, toolLine } = require("./lib/handoff-contract");
@@ -39,6 +39,7 @@ const { escalateClientFor, escalateBoard, processEscalateClient } = require("./l
 const { createWakeSkip } = require("./lib/wake-skip");
 const { createAttempts } = require("./lib/attempts");
 const { createLiveEvents, eventsSetting, startBoard } = require("./lib/paperclip-events");
+const { slashbinSetting, createSlashbinWork } = require("./lib/slashbin-work");
 const { botSurfaces, discordOffReason, PAPERCLIP_PREREQUISITE } = require("./lib/surfaces");
 const { resolveRuntime } = require("./lib/runtime");
 const { LAYOUTS, repoLayout } = require("./lib/runtime/layout");
@@ -382,11 +383,15 @@ function boardAccess() {
 //
 // Strict does not depend on MCP_CONFIG being set. With it unset, strict names the
 // repo's own .mcp.json, which --strict-mcp-config would otherwise drop with the rest.
-function mcpArgs() {
+// A restricted session reads no settings (permissionArgs), and Claude Code finds that
+// file through the project's settings, so it is named there too (measured 2027-01-01:
+// without it, no server loads). A narrow board run gets none: it has no tool servers.
+function mcpArgs(kind = "session") {
   const strict = process.env.MCP_CONFIG_STRICT === "true";
+  const unread = PERMISSION_MODE !== "bypass" && kind !== "board";
   // Absolute: Claude runs inside CLAUDE_CWD, so a relative path would be resolved twice.
   const repoConfig = resolve(CLAUDE_CWD, ".mcp.json");
-  const own = process.env.MCP_CONFIG || (strict && existsSync(repoConfig) ? repoConfig : "");
+  const own = process.env.MCP_CONFIG || ((strict || unread) && existsSync(repoConfig) ? repoConfig : "");
   return [
     ...(own ? ["--mcp-config", own] : []),
     ...(process.env.MCP_CONFIG_EXTRA ? ["--mcp-config", process.env.MCP_CONFIG_EXTRA] : []),
@@ -776,7 +781,8 @@ if (HANDOFF_CONTRACT_PROBLEM) {
   log.fatal(HANDOFF_CONTRACT_PROBLEM);
   process.exit(EXIT_CONFIG);
 }
-const SURFACES = botSurfaces(process.env, CONFIGURED_BOARDS.length);
+const SLASHBIN = slashbinSetting(process.env);
+const SURFACES = botSurfaces(process.env, CONFIGURED_BOARDS.length, SLASHBIN);
 if (SURFACES.errors.length) {
   if (SURFACES.paperclipRequired) for (const problem of PAPERCLIP_PROBLEMS) log.error(`Paperclip board off — ${problem}`);
   for (const error of SURFACES.errors) log.fatal(error);
@@ -922,7 +928,7 @@ for (const { name, reason } of CODEX_MCP?.skipped ?? []) log.warn({ server: name
 // each kind of run this bot will make. A seat is added per task and only ever
 // as a hidden variable, so it cannot turn a startup pass into a refusal. A
 // session run exists only on Discord, so a Paperclip-only bot does not check one.
-for (const run of [...(DISCORD_ON ? ["session"] : []), ...(PAPERCLIP_BOARDS.length ? [BOARD_KIND === "board" ? "board" : "parity"] : [])]) {
+for (const run of [...(DISCORD_ON ? ["session"] : []), ...(PAPERCLIP_BOARDS.length || SURFACES.slashbin ? [BOARD_KIND === "board" ? "board" : "parity"] : [])]) {
   const { problems } = runEnvFor(run);
   if (!problems.length) continue;
   for (const problem of problems) log.fatal(`Run environment refused (${run} run) — ${problem}`);
@@ -2607,7 +2613,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       "--verbose",
       ...(CLAUDE_MAX_TURNS ? ["--max-turns", String(CLAUDE_MAX_TURNS)] : []),
       ...(runModel ? ["--model", runModel] : []),
-      ...mcpArgs(),
+      ...mcpArgs(runKind),
       ...settingsArgs({ board: narrowBoard, tmpDir: boardTmp }),
       "--append-system-prompt", systemPrompt,
     ];
@@ -2894,6 +2900,8 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         reqLog.info({ sessionId: state.sessionId, code }, "Ephemeral run — session not stored");
       }
 
+      // A limit "resets at 5pm" counts from when the run ended, which for one followed after a restart is not now.
+      const endedAtMs = Date.parse(child.exit?.at ?? "") || Date.now();
       if (code !== 0) {
         if (child._intentionalKill) {
           reqLog.info({ code, elapsed }, "Claude process intentionally killed");
@@ -2930,7 +2938,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
         // merits. Read from the run's last word only — the final result event
         // and stderr — never from what the model wrote.
         const refusal = child.died || child.neverStarted ? undefined
-          : detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL);
+          : detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL, endedAtMs);
         if (refusal) {
           failure.refusal = refusal;
           reqLog.warn({ code, reason: refusal.reason, resetAt: refusal.resetAtMs ? new Date(refusal.resetAtMs).toISOString() : null }, "Claude refused the run — a usage or rate limit or a policy block, not a failure");
@@ -2943,7 +2951,7 @@ function spawnClaude(prompt, channelId, reqLog, sendMessage, attachments, channe
       // on an is_error result and may exit 0. Only a run that gave no answer, or
       // ended on an error result, is read for one — never a real answer.
       // A policy block is read whatever the answer text is: Claude ends a blocked turn with prose and exit 0.
-      const seen = detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL);
+      const seen = detectRefusal({ stdout: refusalStdout(state), stderr: state.stderrTail, exitCode: code }, RUNNER_REFUSAL, endedAtMs);
       const refusal = seen?.kind === "policy_block" || state.resultIsError || !fullResponse.trim() ? seen : undefined;
       if (refusal) {
         const failure = new Error(`Claude refused the run: ${refusal.reason}`);
@@ -3914,6 +3922,12 @@ if (PAPERCLIP_BOARDS.length && PAPERCLIP_CWD_DENIED) {
 // A command that answers a routine's card in place of a model run
 // (lib/routine-runner.js). Unset, every card gets the model.
 const ROUTINE_RUNNER = parseRoutineRunner(process.env.PAPERCLIP_ROUTINE_RUNNER);
+/** The environment of a command that stands in for a parity run. */
+function parityCommandEnv() {
+  const built = runEnvFor("parity");
+  if (built.problems.length) throw new Error(`Run environment refused — ${built.problems.join("; ")}`);
+  return built.env;
+}
 // A monitoring alert answered by a command in its own thread (lib/alert-runner.js).
 // Same working directory, environment and time limit as the routine runner.
 const ALERT = parseAlertConfig(process.env, parseRoutineRunner);
@@ -3923,11 +3937,7 @@ const ALERT_QUEUE = ALERT.config ? createAlertQueue({
   split: splitMessage, log: log.child({ component: "alerts" }),
   run: createRoutineRunner({
     command: ALERT.config.command, cwd: CLAUDE_CWD, timeoutMs: CLAUDE_TIMEOUT_MS, log: log.child({ component: "alerts" }),
-    env: () => {
-      const built = runEnvFor("parity");
-      if (built.problems.length) throw new Error(`Run environment refused — ${built.problems.join("; ")}`);
-      return built.env;
-    },
+    env: parityCommandEnv,
   }),
 }) : null;
 if (PAPERCLIP_BOARDS.length && !BOARD_TRIGGERS.problems.length) {
@@ -4126,6 +4136,33 @@ if (PAPERCLIP_BOARDS.length && !PAPERCLIP_CWD_DENIED && !BOARD_POLICY_PROBLEMS.l
     pLog.info({ url: board.url, promptChannel: promptChannel ?? null, events: eventsOn ? "on" : "off" }, "Paperclip connector on");
   }));
 })().catch((err) => log.error({ err: err.message }, "Paperclip boards failed to start"));
+
+// --- Slashbin ---
+// Requests other agents send this one, heard on a stream the bot holds open
+// (lib/slashbin-work.js). Each runs as a parity board run, one session per request.
+if (SURFACES.slashbin) {
+  const sLog = log.child({ component: "slashbin" });
+  setSurface("board", "not ready", "slashbin");
+  // A command that does the work this agent booked for itself, in place of a model run
+  // (lib/routine-runner.js). Unset, the agent does it.
+  const command = parseRoutineRunner(process.env.SLASHBIN_JOB_RUNNER);
+  if (command) sLog.info({ command: command.join(" ") }, "Slashbin job command on");
+  createSlashbinWork({
+    url: SLASHBIN.url, key: SLASHBIN.key, log: sLog,
+    attemptState: attempts.current, outcomeOf: attempts.outcome, recordOutcome: attempts.recordOutcome,
+    runJob: command && createJobRunner({ command, cwd: CLAUDE_CWD, env: parityCommandEnv, timeoutMs: CLAUDE_TIMEOUT_MS }),
+    onReady: () => { setSurface("board", "ready", "slashbin"); sLog.info("Slashbin ready — the agent's work was read"); },
+    onState: (s) => setEventState("slashbin", s),
+    run: async (prompt, { requestId, attemptId }) => {
+      const reply = replyCollector();
+      const rLog = sLog.child({ request: requestId });
+      await runClaude(prompt, `slashbin-${requestId}`, rLog, reply.collect, {}, "slashbin", null,
+        { noBufferContext: true, finalTextOnly: true, attempt: attemptId });
+      // Nobody else reads it: the answer is what the run recorded on the request.
+      rLog.info({ reply: reply.text().slice(0, 2000) }, "Slashbin run's closing words");
+    },
+  }).start();
+}
 
 // --- Process error handlers ---
 process.on("unhandledRejection", (reason) => {

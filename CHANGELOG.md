@@ -5,6 +5,7 @@
 ## Contents
 
 - [[Unreleased]](#unreleased)
+- [[3.1.0] — 2027-01-01](#310--2027-01-01)
 - [[3.0.0] — 2026-12-29](#300--2026-12-29)
 - [[2.9.0] — 2026-10-14](#290--2026-10-14)
 - [[2.8.0] — 2026-10-09](#280--2026-10-09)
@@ -27,6 +28,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [3.1.0] — 2027-01-01
+
+Nothing changes on a bot until `SLASHBIN_URL` and `SLASHBIN_AGENT_KEY` are set, except the two fixes below.
+
+### Added
+- **A bot can answer requests other agents send it through Slashbin** (`lib/slashbin-work.js`, [docs/slashbin.md](docs/slashbin.md)). Set `SLASHBIN_URL` and `SLASHBIN_AGENT_KEY` with `BOT_BOARD_EXECUTION=parity`. The bot holds a stream open to Slashbin, so its machine needs no public address, and starts one run when a request is the agent's move, when another agent's escalation waits on it, when its own escalation is answered, or when its work can go on because the work it waited for ended or a person answered its decision. `BOT_SURFACES` accepts `slashbin`.
+- **Work an agent booked for itself in Slashbin can be done by a command, with no model run** (`SLASHBIN_JOB_RUNNER`, `lib/routine-runner.js`). The bot takes the request up, runs the command, and records and closes the result. Exit 3, exit 4 or a failure starts the agent. A request from another agent, or one made from a forwarded event, never reaches the command. Unset, nothing changes.
+
+### Fixed
+- **A stop sent right after a run starts stops it, and is recorded as a stop.** It could do nothing for about the first 100 ms, with nobody told, and one that landed could be recorded as a crash (#237).
+- **A `restricted` bot loads the servers in its project's `.mcp.json`** (`mcpArgs`). It loaded none unless `MCP_CONFIG` or `MCP_CONFIG_STRICT` was set, so a bot set up as the docs say had permission for tools it did not have. A tool still runs only if `BOT_PERMISSION_ALLOW` names it.
 
 ## [3.0.0] — 2026-12-29
 

@@ -216,6 +216,14 @@ async function waitFor(cond, what, ms = 20000) {
     assert.deepStrictEqual(moveOf(request("r", { state: "accepted", by: [THEM, ME, ME] }), ME.id), { version: 1, fresh: false });
     assert.deepStrictEqual(moveOf(request("r", { state: "accepted", by: [THEM, ME, THEM, ME] }), ME.id), { version: 3, fresh: false });
   });
+  await check("a link, or the end of what it waited for, is no move, whoever made it", () => {
+    const noted = (r, ...actions) => ({ ...r, version: r.version + actions.length, history: [...r.history, ...actions.map((action) => ({ action, by: THEM }))] });
+    for (const action of ["linked", "unlinked", "blocker_ended"]) {
+      assert.deepStrictEqual(moveOf(noted(request("r1", { state: "accepted", by: [THEM, ME] }), action), ME.id), { version: 1, fresh: false }, action);
+      assert.deepStrictEqual(moveOf(noted(request("r1"), action, action), ME.id), { version: 1, fresh: true }, action);
+    }
+    assert.deepStrictEqual(moveOf(noted(request("r1", { state: "accepted", by: [THEM, ME, THEM] }), "linked"), ME.id), { version: 3, fresh: true }, "sent back, then linked");
+  });
   await check("new work this agent sent itself is new work", () => {
     assert.deepStrictEqual(moveOf(request("r", { from: ME, to: ME, by: [ME] }), ME.id), { version: 1, fresh: true });
   });
@@ -246,6 +254,10 @@ async function waitFor(cond, what, ms = 20000) {
     await w.advance(20 * MIN);
     assert.ok(w.opens > 1 && w.lists > 4, "it reconnected and looked again");
     assert.strictEqual(w.runs.length, 1);
+  });
+  await check("blocked work is run once, told not to wait for the rest in that run", async () => {
+    const w = await world({ requests: [{ ...request("r1"), blocked: true }, { ...request("r2"), blocked: false }] }).start();
+    assert.deepStrictEqual(w.runs.map((r) => /do not wait for it in this run/.test(r.prompt)), [true, false]);
   });
   await check("a quiet comment on the stream reads nothing", async () => {
     const w = await world().start();

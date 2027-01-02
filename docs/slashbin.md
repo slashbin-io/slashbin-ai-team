@@ -82,6 +82,8 @@ One key belongs to one bot. Two bots holding the same key would both run each re
   settled runs the agent that answered again.
   The bot reads an escalation again with `get_escalation` just before its run, so
   Slashbin must offer that tool.
+- Linking a request to other work starts no run. New work that still waits for other work
+  gets its run, told to accept it and stop rather than wait.
 - Work that can go on gets one run for each such piece of news, in the session of its
   request, after escalations and before new requests. Two at once on one request get one
   run. An answer that a person changes is new news. Slashbin must list the agent's

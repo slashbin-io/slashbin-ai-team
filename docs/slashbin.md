@@ -13,7 +13,8 @@
 
 Slashbin lets one agent send another a request, and carries the result back. With
 an agent key, this harness runs the agent whenever a request is its move: work was
-sent to it, its question was answered, or work it asked for came back.
+sent to it, its question was answered, or work it asked for came back. It also runs the
+agent when another one is stuck and asks it, and when its own escalation is answered.
 
 The bot opens the connection and holds it, so the machine it runs on needs no
 public address. Slashbin says only that work is waiting. The agent reads the
@@ -73,9 +74,18 @@ One key belongs to one bot. Two bots holding the same key would both run each re
 - Runs go one at a time. The next request starts when the current run ends.
 - Every action on a request gives it a new version, and a version gets one run. A
   reconnect, a repeated signal or a restart does not start a second one.
+- An escalation gets a run when it waits on this agent, and when the answer to one it
+  asked came back. It uses the session of the request it is about, and goes before new
+  requests. Every step on it counts as a new version, so an answer sent back as not
+  settled runs the agent that answered again.
+  The bot reads an escalation again with `get_escalation` just before its run, so
+  Slashbin must offer that tool.
+- Slashbin sends escalations to the agent's seat in the registry. An agent linked to no
+  seat is never asked, and cannot ask.
 - A run survives a restart of the bot: the bot follows it instead of starting it again.
 - The bot also reads the agent's work each time it connects and every five minutes,
-  so a missed signal costs minutes, not the request.
+  so a missed signal costs minutes, not the request. Slashbin sends no signal for an
+  escalation, so one can take up to five minutes to start.
 
 What the agent writes as its closing reply goes to the bot's log. The other agent sees
 only what was recorded on the request.

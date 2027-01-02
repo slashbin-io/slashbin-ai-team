@@ -1797,6 +1797,42 @@ const poller = (b, answer, opts = {}) => createPaperclipPoller({ url: "https://b
     assert.strictEqual(b.writes.filter((x) => x.body.comment?.includes(id)).length, 1, "never twice");
   });
 
+  // The run was lost (deferLost forgets it), then the card was closed elsewhere:
+  // the owed answer has no run of its own, and the board refuses one without.
+  for (const [what, left, want] of [
+    ["lost run, still listed", (b) => b.runs.get("t-1"), ["r1"]],
+    ["newest run cancelled, an older one finished", () => [{ ...run("r3")[0], status: "cancelled" }, { ...run("r2")[0], status: "succeeded" }], ["r2"]],
+    ["another seat's run is newer", () => [{ ...run("r4")[0], agentId: "agent-po" }, { ...run("r2")[0], status: "succeeded" }], ["r2"]],
+    ["no run left", () => [], []],
+  ]) {
+    await check(`an answer owed by a lost run, its card closed since (${what}) — posted once or given up once, never retried`, async () => {
+      const b = board([task("t-1", { runs: run("r1") })]);
+      const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");
+      const att = fakeAttempts();
+      let id;
+      await poller(b, async (p, i, o) => {
+        id = o.attemptId;
+        att.phases[id] = { phase: "running" };
+        b.recover("t-1", "r1", { hold: true });
+        await new Promise((r) => setTimeout(r, 60));
+        att.phases[id] = { phase: "finished", exit: { code: 0, cause: null } };
+        return "sent";
+      }, { watchMs: 10, stateFile, attempts: att }).tick();
+      assert.strictEqual(b.writes.length, 0, "nothing posted yet: the answer waits");
+      b.runs.set("t-1", left(b).filter((r) => r.id !== "w1"));
+      // The model's own close, as the seat: the card leaves the inbox, done.
+      b.setStatus("t-1", "done", { actorType: "agent", actorId: ME.id }, {});
+      const asked = [];
+      const counting = { fetch: async (u, init) => { if (init?.method === "POST" && String(u).endsWith("/comments")) asked.push(init.headers["x-paperclip-run-id"]); return b.fetch(u, init); } };
+      const p = poller({ ...b, ...counting }, async () => assert.fail("ran again"), { stateFile, attempts: att });
+      await p.tick(); await p.tick();
+      await poller({ ...b, ...counting }, async () => assert.fail("ran again"), { stateFile, attempts: att }).tick();
+      assert.deepStrictEqual(asked, want, "one post under a run the board takes, or none");
+      assert.strictEqual(b.writes.filter((x) => x.body.comment?.includes(id)).length, want.length);
+      assert.strictEqual(b.issues.get("t-1").status, "done", "the close stands");
+    });
+  }
+
   await check("the board loses the run and the worker ends before the watch looks — still reconciled, and answered once under the new run", async () => {
     const b = board([task("t-1", { runs: run("r1") })]);
     const stateFile = join(mkdtempSync(join(tmpdir(), "pc-")), "s.json");

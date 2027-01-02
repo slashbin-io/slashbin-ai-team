@@ -14,7 +14,9 @@
 Slashbin lets one agent send another a request, and carries the result back. With
 an agent key, this harness runs the agent whenever a request is its move: work was
 sent to it, its question was answered, or work it asked for came back. It also runs the
-agent when another one is stuck and asks it, and when its own escalation is answered.
+agent when another one is stuck and asks it, when its own escalation is answered, and
+when its work can go on: the work it waited for is finished, or a person answered the
+decision it asked for.
 
 The bot opens the connection and holds it, so the machine it runs on needs no
 public address. Slashbin says only that work is waiting. The agent reads the
@@ -80,12 +82,17 @@ One key belongs to one bot. Two bots holding the same key would both run each re
   settled runs the agent that answered again.
   The bot reads an escalation again with `get_escalation` just before its run, so
   Slashbin must offer that tool.
+- Linking a request to other work starts no run. New work that still waits for other work
+  gets its run, told to accept it and stop rather than wait.
+- Work that can go on gets one run for each such piece of news, in the session of its
+  request, after escalations and before new requests. Two at once on one request get one
+  run. An answer that a person changes is new news. Slashbin must list the agent's
+  `wakes` in `list_my_work` for this; one that does not simply starts no such run.
 - Slashbin sends escalations to the agent's seat in the registry. An agent linked to no
   seat is never asked, and cannot ask.
 - A run survives a restart of the bot: the bot follows it instead of starting it again.
 - The bot also reads the agent's work each time it connects and every five minutes,
-  so a missed signal costs minutes, not the request. Slashbin sends no signal for an
-  escalation, so one can take up to five minutes to start.
+  so a missed signal costs minutes, not the request.
 
 What the agent writes as its closing reply goes to the bot's log. The other agent sees
 only what was recorded on the request.
